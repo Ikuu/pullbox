@@ -5,6 +5,12 @@ section as its GitHub release notes, followed by
 `packaging/release-install.md`. Keep each entry on one line: GitHub shows
 line breaks in release notes as they are.
 
+## 0.5.4 – 2026-12-04
+
+### Changes
+- The pull list shows the series you follow as covers: your newest issue, or the newest one out from ComicVine if you don't have it yet, with a badge counting new issues. Click a cover to show the series' newest comic in the library
+- The pull list checks your series again the first time it's opened after updating, to fetch their covers
+
 ## 0.5.3 – 2026-12-04
 
 ### Changes
