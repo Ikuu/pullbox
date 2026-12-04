@@ -5,6 +5,11 @@ section as its GitHub release notes, followed by
 `packaging/release-install.md`. Keep each entry on one line: GitHub shows
 line breaks in release notes as they are.
 
+## 0.5.2 – 2026-12-04
+
+### Bug Fixes
+- Fixed the pull list listing a series once for each value of its Volume tag, such as one entry per collected edition. Series are now followed by name, and ones already followed more than once are merged. An older run with the same name no longer counts as owning a new run's issues, as issues are matched by number and cover date
+
 ## 0.5.1 – 2026-12-04
 
 ### Changes
