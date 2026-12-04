@@ -5,6 +5,17 @@ section as its GitHub release notes, followed by
 `packaging/release-install.md`. Keep each entry on one line: GitHub shows
 line breaks in release notes as they are.
 
+## 0.5.0 – 2026-12-04
+
+### Additions
+- Pull list (Pull List in the sidebar or File menu): follow the series you're reading and see which of their issues on ComicVine you don't have yet: new ones since your latest, ones coming soon, and gaps in your run, each linked to its ComicVine page. The first time, series with an issue from the last six months are offered. It checks again when opened if the last check was over 12 hours ago, and the sidebar shows how many issues are new
+- Page editor (right-click a comic → Edit Pages…): see a comic's pages, remove some (scanner credits, adverts), choose the cover and drag pages into a new order. ComicInfo.xml's page count and page list are kept in step, and the original goes to the Trash
+- Check Archives (File menu, or right-click a folder): finds comics that can't be read, empty pages, pages that aren't images, junk files (Thumbs.db, __MACOSX, .nfo, web links) and wrong page counts. Junk and page counts can be fixed from the window, and bad pages opened in the page editor. A full check also reads every page to find damage anywhere in a file
+
+### Changes
+- Lossless AVIF compression stores black-and-white pages, such as most manga, as greyscale, roughly halving them
+- macOS resource-fork files (__MACOSX) no longer count as pages, so some comics show a smaller, correct page count after the next scan
+
 ## 0.4.3 – 2026-11-15
 
 ### Changes
