@@ -23,7 +23,8 @@ A desktop app for managing, tagging and compressing CBZ/CBR comic libraries.
   sidebar or File menu; the first time, series with an issue from the last six
   months are offered) and Pullbox checks ComicVine for issues you don't have:
   new ones since your latest, ones coming soon, and gaps in your run. Each
-  links to its ComicVine page. It checks again when opened if the last check
+  links to its ComicVine page. The series you follow are shown as covers:
+  your newest issue, or the newest one out if you don't have it yet. It checks again when opened if the last check
   was over 12 hours ago, or on **Check Now**. Needs a ComicVine API key.
 - **Library stats**: total size, space saved by compression, untagged
   comics, and size by format, series and publisher, for the whole library

@@ -106,13 +106,23 @@ pub fn owned_issues(comics: &[ComicRecord]) -> HashMap<SeriesKey, Owned> {
 /// Whether the library has this issue: one with its number and, where both
 /// dates are known, a cover date within a few months of it.
 fn is_owned(issue: &ListedIssue, owned: &Owned) -> bool {
-    let cover = issue.cover_date.as_deref().and_then(year_month);
-    owned.get(&normalize_number(&issue.issue_number)).is_some_and(|dates| {
-        dates.iter().any(|date| match (date, cover) {
-            (Some((y1, m1)), Some((y2, m2))) => ((y1 * 12 + m1) - (y2 * 12 + m2)).abs() <= SAME_ISSUE_MONTHS,
-            _ => true,
-        })
-    })
+    owned.get(&normalize_number(&issue.issue_number)).is_some_and(|dates| dates.iter().any(|&date| dated_near(date, issue)))
+}
+
+/// Whether a comic in the library is this issue, by the same test.
+pub fn is_issue(comic: &ComicRecord, issue: &ListedIssue) -> bool {
+    let number = comic.meta.number.trim();
+    let date = comic.meta.year.map(|year| (year, comic.meta.month.unwrap_or(1)));
+    !number.is_empty() && normalize_number(number) == normalize_number(&issue.issue_number) && dated_near(date, issue)
+}
+
+/// Whether a comic dated (year, month) can be this issue: true if either
+/// date is unknown.
+fn dated_near(date: Option<(i32, i32)>, issue: &ListedIssue) -> bool {
+    match (date, issue.cover_date.as_deref().and_then(year_month)) {
+        (Some((y1, m1)), Some((y2, m2))) => ((y1 * 12 + m1) - (y2 * 12 + m2)).abs() <= SAME_ISSUE_MONTHS,
+        _ => true,
+    }
 }
 
 /// (year, month) of a `YYYY-MM-DD` date.
@@ -319,6 +329,7 @@ mod tests {
             cover_date: cover.map(Into::into),
             store_date: store.map(Into::into),
             site_detail_url: String::new(),
+            image: None,
         }
     }
 
@@ -389,6 +400,16 @@ mod tests {
         assert!(is_owned(&issues[1], &owned), "dated by when it went on sale");
         // Without a date to go on, the number is enough.
         assert!(is_owned(&issues[0], &self::owned(&[("3", None)])));
+    }
+
+    #[test]
+    fn matches_comics_to_issues() {
+        let six = issue(6, "6", Some("2026-12-01"), Some("2026-10-21"));
+        let undated = ComicRecord { meta: ComicMeta { year: None, month: None, ..comic("/c/6.cbz", "X", None, "006", (0, 0)).meta }, ..comic("/c/6.cbz", "X", None, "006", (0, 0)) };
+        assert!(is_issue(&undated, &six), "no date to go on: the number is enough");
+        assert!(is_issue(&comic("/c/a.cbz", "X", None, "6", (2026, 11)), &six));
+        assert!(!is_issue(&comic("/c/b.cbz", "X", None, "6", (2014, 3)), &six), "another run's #6");
+        assert!(!is_issue(&comic("/c/c.cbz", "X", None, "5", (2026, 12)), &six));
     }
 
     #[test]

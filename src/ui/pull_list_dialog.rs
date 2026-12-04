@@ -5,15 +5,20 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-use egui::{RichText, vec2};
+use egui::{RichText, Sense, Vec2, vec2};
 
-use super::widgets::{loading, search_field, section, window_header};
+use super::widgets::{loading, paint_badge, search_field, section, window_header};
 use crate::comicvine::ListedIssue;
 use crate::library::pull_check::{self, CheckEvent, CheckHandle, Target};
 use crate::library::pull_list::{self, Follow, Following, Owned, Report, SeriesKey, Suggestion};
 use crate::library::{ComicRecord, Database, Root};
 use crate::theme;
+use crate::thumbnails::Thumbnails;
 use crate::util::{format_day, format_month, natural_cmp, now_secs, today};
+
+/// The size of a followed series' cover, and the space between them.
+const CARD_COVER: Vec2 = vec2(120.0, 180.0);
+const CARD_GAP: f32 = 14.0;
 
 /// Checked longer ago than this, the list is checked again when opened.
 const STALE_AFTER_SECS: i64 = 12 * 3600;
@@ -26,6 +31,8 @@ pub enum PullListOutcome {
     OpenSettings,
     /// The follows or stored issues changed, e.g. for the sidebar's count.
     Changed,
+    /// Show this comic in the library.
+    Show(PathBuf),
 }
 
 /// Choosing which series to follow.
@@ -42,6 +49,8 @@ pub struct PullListDialog {
     /// Every series in comic folders, recent ones first.
     series: Vec<Suggestion>,
     owned: HashMap<SeriesKey, Owned>,
+    /// The comics in each series, as indices into `comics`.
+    by_series: HashMap<SeriesKey, Vec<usize>>,
     follows: Vec<Follow>,
     issues: HashMap<u64, Vec<ListedIssue>>,
     report: Report,
@@ -80,6 +89,7 @@ impl PullListDialog {
             api_key,
             ignored_publishers,
             owned: pull_list::owned_issues(&comics),
+            by_series: comics_by_series(&comics),
             comics,
             series,
             follows: Vec::new(),
@@ -116,6 +126,7 @@ impl PullListDialog {
     pub fn update_comics(&mut self, db: &Database, comics: &[ComicRecord]) -> anyhow::Result<()> {
         self.comics = comics.to_vec();
         self.owned = pull_list::owned_issues(comics);
+        self.by_series = comics_by_series(comics);
         self.reload(db)
     }
 
@@ -193,7 +204,7 @@ impl PullListDialog {
         false
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, db: &Database) -> Option<PullListOutcome> {
+    pub fn show(&mut self, ctx: &egui::Context, db: &Database, thumbnails: &mut Thumbnails) -> Option<PullListOutcome> {
         let mut outcome = self.poll(db).then_some(PullListOutcome::Changed);
         let mut open = true;
         egui::Window::new("Pull List")
@@ -202,7 +213,7 @@ impl PullListDialog {
             .show(ctx, |ui| {
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                 open = !window_header(ui, "Pull List");
-                let result = if self.choosing.is_some() { self.choose(ui, db) } else { self.list(ui) };
+                let result = if self.choosing.is_some() { self.choose(ui, db) } else { self.list(ui, thumbnails) };
                 if result.is_some() {
                     outcome = result;
                 }
@@ -215,7 +226,7 @@ impl PullListDialog {
 
     // ----- the list -----
 
-    fn list(&mut self, ui: &mut egui::Ui) -> Option<PullListOutcome> {
+    fn list(&mut self, ui: &mut egui::Ui, thumbnails: &mut Thumbnails) -> Option<PullListOutcome> {
         let mut outcome = None;
         ui.horizontal(|ui| {
             let checked = self.follows.iter().filter_map(|f| f.checked).min();
@@ -262,11 +273,12 @@ impl PullListDialog {
             ui.colored_label(ui.visuals().error_fg_color, format!("The check stopped: {error}"));
         }
         ui.separator();
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.list_body(ui));
-        outcome
+        let shown = egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.list_body(ui, thumbnails));
+        outcome.or(shown.inner)
     }
 
-    fn list_body(&self, ui: &mut egui::Ui) {
+    fn list_body(&self, ui: &mut egui::Ui, thumbnails: &mut Thumbnails) -> Option<PullListOutcome> {
+        let mut outcome = None;
         let palette = theme::palette();
         let report = &self.report;
 
@@ -319,20 +331,105 @@ impl PullListDialog {
 
         if !report.following.is_empty() {
             section(ui, &format!("Following ({})", report.following.len()));
-            for following in &report.following {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(following.key.label());
-                    let (text, color) = following_status(following, self.failures.contains_key(&following.key));
-                    match color {
-                        Some(color) => ui.colored_label(color, text),
-                        None => ui.weak(text),
-                    };
-                });
-            }
+            ui.add_space(4.0);
+            // Top-aligned: a name on two lines makes its card taller.
+            let rows = egui::Layout::left_to_right(egui::Align::Min).with_main_wrap(true);
+            ui.with_layout(rows, |ui| {
+                ui.spacing_mut().item_spacing = vec2(CARD_GAP, CARD_GAP);
+                for following in &report.following {
+                    if let Some(o) = self.card(ui, following, thumbnails) {
+                        outcome = Some(o);
+                    }
+                }
+            });
         }
         if self.follows.is_empty() {
             ui.label("You're not following any series yet. Choose Series… to pick some.");
         }
+        outcome
+    }
+
+    /// The newest comic the library has of a followed series: the one that
+    /// is the newest issue on ComicVine it has, else the latest dated.
+    fn newest_comic(&self, following: &Following) -> Option<&ComicRecord> {
+        let comics = self.by_series.get(&following.key)?.iter().map(|&i| &self.comics[i]);
+        if let Some(issue) = &following.newest_owned
+            && let Some(comic) = comics.clone().find(|c| pull_list::is_issue(c, issue))
+        {
+            return Some(comic);
+        }
+        let number = |c: &ComicRecord| c.meta.number.trim().parse::<f64>().ok().map(|n| (n * 1000.0) as i64);
+        comics.max_by_key(|c| (c.meta.year, c.meta.month, number(c)))
+    }
+
+    /// A followed series as its cover, name and where the library is up to.
+    /// The cover is of the newest issue out: from the library if it's
+    /// there, else from ComicVine.
+    fn card(&self, ui: &mut egui::Ui, following: &Following, thumbnails: &mut Thumbnails) -> Option<PullListOutcome> {
+        let newest_comic = self.newest_comic(following);
+        let missing_newest = following.newest_out.as_ref().filter(|out| following.newest_owned.as_ref().is_none_or(|o| o.id != out.id));
+        let failed = self.failures.contains_key(&following.key);
+        let (headline, color, detail) = following_status(following, failed);
+
+        let mut outcome = None;
+        ui.allocate_ui_with_layout(vec2(CARD_COVER.x, CARD_COVER.y + 64.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+            ui.set_width(CARD_COVER.x);
+            let (rect, response) = ui.allocate_exact_size(CARD_COVER, Sense::click());
+            if response.hovered() && newest_comic.is_some() {
+                ui.painter().rect_filled(rect.expand(4.0), 6.0, ui.visuals().widgets.hovered.weak_bg_fill);
+            }
+            let image = match (missing_newest.and_then(ListedIssue::cover_url), newest_comic) {
+                (Some(url), _) => Some(egui::Image::new(url.to_owned())),
+                (None, Some(comic)) => thumbnails.get(comic).map(egui::Image::from_texture),
+                (None, None) => None,
+            };
+            // Sitting on the bottom of the box, like the library's covers.
+            // Fitted inside the box whatever size the picture is.
+            let image = image.map(|image| image.fit_to_exact_size(CARD_COVER).maintain_aspect_ratio(true));
+            let size = image.as_ref().and_then(|image| image.load_and_calc_size(ui, CARD_COVER));
+            let cover = match image.zip(size) {
+                Some((image, size)) => {
+                    let cover = egui::Rect::from_min_size(egui::pos2(rect.center().x - size.x / 2.0, rect.bottom() - size.y), size);
+                    image.corner_radius(3.0).paint_at(ui, cover);
+                    cover
+                }
+                None => {
+                    ui.painter().rect_filled(rect.shrink(6.0), 3.0, ui.visuals().faint_bg_color);
+                    rect.shrink(6.0)
+                }
+            };
+            if following.new > 0 {
+                let palette = theme::palette();
+                let font = egui::TextStyle::Small.resolve(ui.style());
+                let text = format!("{} new", following.new);
+                paint_badge(ui.painter(), cover.left_top() + vec2(5.0, 5.0), egui::Align2::LEFT_TOP, &text, font, palette.selection_fg, palette.selection_bg);
+            }
+
+            ui.add_space(2.0);
+            ui.add(egui::Label::new(RichText::new(following.key.label()).family(theme::bold())).wrap());
+            let headline = RichText::new(headline).small();
+            match color {
+                Some(color) => ui.label(headline.color(color)),
+                None => ui.label(headline.weak()),
+            };
+            if let Some(detail) = detail {
+                ui.add(egui::Label::new(RichText::new(detail).small().weak()).truncate());
+            }
+
+            let mut hover = following.key.label();
+            if let Some(newest) = missing_newest.filter(|i| i.cover_url().is_some()) {
+                hover += &format!("\nCover of #{}, which you don't have yet", newest.issue_number);
+            }
+            if let Some(comic) = newest_comic {
+                hover += "\nClick to show its newest comic in the library";
+                if response.on_hover_text(hover).clicked() {
+                    outcome = Some(PullListOutcome::Show(comic.path.clone()));
+                }
+            } else {
+                response.on_hover_text(hover);
+            }
+        });
+        outcome
     }
 
     // ----- choosing series -----
@@ -496,39 +593,41 @@ fn issue_row(ui: &mut egui::Ui, series: Option<&SeriesKey>, issue: &ListedIssue)
     });
 }
 
-/// Where the library is up to with a followed series, and whether to draw
-/// attention to it.
-fn following_status(following: &Following, failed: bool) -> (String, Option<egui::Color32>) {
+/// Where the library is up to with a followed series: a headline, its
+/// colour if it needs attention, and the newest issue out.
+fn following_status(following: &Following, failed: bool) -> (String, Option<egui::Color32>, Option<String>) {
     let palette = theme::palette();
     if failed {
-        return ("couldn't be checked".to_owned(), Some(palette.negative));
+        return ("Couldn't be checked".to_owned(), Some(palette.negative), None);
     }
     if !following.checked {
-        return ("not checked yet".to_owned(), None);
+        return ("Not checked yet".to_owned(), None, None);
     }
-    let out = |issue: &ListedIssue| {
-        let date = issue.store_date.as_deref().or(issue.cover_date.as_deref()).map(format_day);
-        match date {
-            Some(date) => format!("#{} (out {date})", issue.issue_number),
-            None => format!("#{}", issue.issue_number),
-        }
+    let Some(newest) = &following.newest_out else {
+        return ("Nothing out yet".to_owned(), None, None);
     };
-    match (&following.newest_owned, &following.newest_out) {
-        (_, None) => ("nothing out on ComicVine yet".to_owned(), None),
-        (Some(owned), Some(newest)) if following.new == 0 => {
-            let text = if owned.id == newest.id { format!("up to date with {}", out(newest)) } else { format!("up to date: you have {}", out(owned)) };
-            (text, Some(palette.positive))
-        }
-        (owned, Some(newest)) => {
-            let have = owned.as_ref().map_or("none of its recent issues".to_owned(), |o| format!("#{}", o.issue_number));
-            let new = match following.new {
-                0 => String::new(),
-                1 => ", 1 new".to_owned(),
-                n => format!(", {n} new"),
-            };
-            (format!("you have {have}, newest is {}{new}", out(newest)), following.new.gt(&0).then_some(palette.neutral))
+    let date = newest.store_date.as_deref().or(newest.cover_date.as_deref()).map(format_day);
+    let detail = match date {
+        Some(date) => format!("#{}, {date}", newest.issue_number),
+        None => format!("#{}", newest.issue_number),
+    };
+    match (following.new, &following.newest_owned) {
+        (0, Some(_)) => ("Up to date".to_owned(), Some(palette.positive), Some(detail)),
+        (0, None) => ("None of its recent issues".to_owned(), None, Some(format!("Newest {detail}"))),
+        (1, _) => ("1 new issue".to_owned(), Some(palette.neutral), Some(detail)),
+        (n, _) => (format!("{n} new issues"), Some(palette.neutral), Some(format!("Up to {detail}"))),
+    }
+}
+
+/// The comics in each series, as indices into `comics`.
+fn comics_by_series(comics: &[ComicRecord]) -> HashMap<SeriesKey, Vec<usize>> {
+    let mut by_series: HashMap<SeriesKey, Vec<usize>> = HashMap::new();
+    for (i, comic) in comics.iter().enumerate() {
+        if let Some(key) = SeriesKey::of(comic) {
+            by_series.entry(key).or_default().push(i);
         }
     }
+    by_series
 }
 
 /// "#3, #5 and #8".
@@ -572,6 +671,7 @@ mod tests {
             cover_date: None,
             store_date: None,
             site_detail_url: String::new(),
+            image: None,
         };
         assert_eq!(numbers(&[issue("3")]), "#3");
         assert_eq!(numbers(&[issue("3"), issue("5"), issue("8")]), "#3, #5 and #8");

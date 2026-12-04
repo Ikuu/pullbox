@@ -25,7 +25,7 @@ pub struct Named {
     pub name: String,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct Image {
     #[serde(default)]
     pub small_url: String,
@@ -125,6 +125,14 @@ pub struct ListedIssue {
     pub store_date: Option<String>,
     #[serde(default)]
     pub site_detail_url: String,
+    pub image: Option<Image>,
+}
+
+impl ListedIssue {
+    /// A small picture of the cover, if ComicVine has one.
+    pub fn cover_url(&self) -> Option<&str> {
+        self.image.as_ref().map(|i| i.small_url.as_str()).filter(|url| !url.is_empty())
+    }
 }
 
 #[derive(Deserialize)]
@@ -197,7 +205,7 @@ impl Client {
             "/issues/",
             &[
                 ("filter", &filter),
-                ("field_list", "id,issue_number,name,cover_date,store_date,site_detail_url"),
+                ("field_list", "id,issue_number,name,cover_date,store_date,site_detail_url,image"),
                 ("sort", "cover_date:desc"),
                 ("limit", "100"),
             ],

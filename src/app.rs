@@ -644,7 +644,7 @@ impl PullboxApp {
 
     fn show_pull_list(&mut self, ctx: &egui::Context) {
         let Some(dialog) = &mut self.pull_list else { return };
-        match dialog.show(ctx, &self.db) {
+        match dialog.show(ctx, &self.db, &mut self.thumbnails) {
             Some(PullListOutcome::Changed) => {
                 let counted = self.update_pull_count();
                 self.report_error(counted);
@@ -653,6 +653,7 @@ impl PullboxApp {
                 let message = "Enter your ComicVine API key to check the pull list.".to_owned();
                 self.settings_dialog = Some(SettingsDialog::new(self.settings.clone(), Some(message)));
             }
+            Some(PullListOutcome::Show(path)) => self.show_comic(&path),
             Some(PullListOutcome::Close) => self.pull_list = None,
             None => {}
         }

@@ -9,14 +9,14 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use super::model::{ComicMeta, ComicRecord, LibraryKind, Root};
 use super::pull_list::{Follow, SeriesKey};
 use crate::archive::Format;
-use crate::comicvine::ListedIssue;
+use crate::comicvine::{Image, ListedIssue};
 
 /// Tables of extra facts about comics, keyed by path. Their rows follow a
 /// comic when it's renamed and go when it leaves the library.
 const COMIC_DATA_TABLES: [&str; 2] = ["collects", "original_sizes"];
 
 /// Bump when the schema changes and add a step to `migrate`.
-const SCHEMA_VERSION: i32 = 9;
+const SCHEMA_VERSION: i32 = 10;
 
 pub struct Database {
     conn: Connection,
@@ -154,6 +154,15 @@ impl Database {
                  DELETE FROM follows WHERE volume <> '';",
             )?;
         }
+        if version < 10 && !self.has_column("pull_issues", "image_url")? {
+            // Covers for the pull list. Forgetting when series were checked
+            // makes the pull list check them again when it's next opened,
+            // which fills them in.
+            self.conn.execute_batch(
+                "ALTER TABLE pull_issues ADD COLUMN image_url TEXT NOT NULL DEFAULT '';
+                 UPDATE follows SET checked = NULL;",
+            )?;
+        }
         // Never lower the version: a newer build may have upgraded the database.
         if version < SCHEMA_VERSION {
             self.conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -289,8 +298,8 @@ impl Database {
         tx.execute("DELETE FROM pull_issues WHERE cv_volume = ?1", [cv_volume as i64])?;
         {
             let mut insert = tx.prepare(
-                "INSERT OR REPLACE INTO pull_issues (id, cv_volume, number, name, cover_date, store_date, url)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT OR REPLACE INTO pull_issues (id, cv_volume, number, name, cover_date, store_date, url, image_url)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )?;
             for i in issues {
                 insert.execute(params![
@@ -300,7 +309,8 @@ impl Database {
                     i.name,
                     i.cover_date,
                     i.store_date,
-                    i.site_detail_url
+                    i.site_detail_url,
+                    i.cover_url().unwrap_or_default()
                 ])?;
             }
         }
@@ -312,7 +322,7 @@ impl Database {
     /// The stored issues of each ComicVine series, newest first.
     pub fn pull_issues(&self) -> Result<HashMap<u64, Vec<ListedIssue>>> {
         let mut stmt = self.conn.prepare(
-            "SELECT cv_volume, id, number, name, cover_date, store_date, url FROM pull_issues
+            "SELECT cv_volume, id, number, name, cover_date, store_date, url, image_url FROM pull_issues
              ORDER BY cover_date DESC, id DESC",
         )?;
         let mut issues: HashMap<u64, Vec<ListedIssue>> = HashMap::new();
@@ -326,6 +336,7 @@ impl Database {
                     cover_date: r.get(4)?,
                     store_date: r.get(5)?,
                     site_detail_url: r.get(6)?,
+                    image: Some(r.get::<_, String>(7)?).filter(|url| !url.is_empty()).map(|small_url| Image { small_url }),
                 },
             ))
         })?;
@@ -509,8 +520,9 @@ mod tests {
         let db = Database::open(&path).unwrap();
         db.conn
             .execute_batch(
-                "INSERT INTO follows (series, volume, cv_volume) VALUES
-                     ('Absolute Batman', '3', NULL), ('Absolute Batman', '4', 42), ('Robin', '', NULL);",
+                "INSERT INTO follows (series, volume, cv_volume, checked) VALUES
+                     ('Absolute Batman', '3', NULL, NULL), ('Absolute Batman', '4', 42, 5), ('Robin', '', NULL, 5);
+                 ALTER TABLE pull_issues DROP COLUMN image_url;",
             )
             .unwrap();
         db.conn.pragma_update(None, "user_version", 8).unwrap();
@@ -519,6 +531,7 @@ mod tests {
         let follows = Database::open(&path).unwrap().follows().unwrap();
         let names: Vec<&str> = follows.iter().map(|f| f.key.series.as_str()).collect();
         assert_eq!(names, ["Absolute Batman", "Robin"]);
+        assert!(follows.iter().all(|f| f.checked.is_none()), "checked again to fetch covers");
     }
 
     #[test]
@@ -539,6 +552,7 @@ mod tests {
             cover_date: Some("2027-01-01".into()),
             store_date: None,
             site_detail_url: "https://comicvine.gamespot.com/x/4000-1/".into(),
+            image: Some(Image { small_url: "https://comicvine.gamespot.com/a/uploads/scale_small/1.jpg".into() }),
         };
         db.save_pull_issues(160861, std::slice::from_ref(&issue), 1000).unwrap();
 
