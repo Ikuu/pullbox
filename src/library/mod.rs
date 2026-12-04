@@ -3,6 +3,8 @@
 mod db;
 mod model;
 pub mod scanner;
+pub mod pull_check;
+pub mod pull_list;
 pub mod series_check;
 pub mod stats;
 pub mod story_arcs;

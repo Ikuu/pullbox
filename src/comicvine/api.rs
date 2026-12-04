@@ -99,6 +99,34 @@ pub struct Issue {
     pub story_arc_credits: Vec<Credit>,
 }
 
+/// The series an issue belongs to.
+#[derive(Clone, Debug, Deserialize)]
+pub struct VolumeRef {
+    pub id: u64,
+    #[serde(default)]
+    pub name: String,
+}
+
+#[derive(Deserialize)]
+struct IssueVolume {
+    volume: VolumeRef,
+}
+
+/// An issue as listed for a series, for the pull list.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct ListedIssue {
+    pub id: u64,
+    #[serde(default)]
+    pub issue_number: String,
+    pub name: Option<String>,
+    /// `YYYY-MM-DD`; usually a month or two after the issue is out.
+    pub cover_date: Option<String>,
+    /// `YYYY-MM-DD`: when the issue is (or was) in shops.
+    pub store_date: Option<String>,
+    #[serde(default)]
+    pub site_detail_url: String,
+}
+
 #[derive(Deserialize)]
 struct Envelope<T> {
     status_code: u32,
@@ -153,6 +181,27 @@ impl Client {
 
     pub fn issue(&mut self, id: u64) -> Result<Issue> {
         self.get(&format!("/issue/4000-{id}/"), &[("field_list", ISSUE_DETAIL_FIELDS)])
+    }
+
+    /// The series an issue belongs to.
+    pub fn issue_volume(&mut self, issue_id: u64) -> Result<VolumeRef> {
+        let found: IssueVolume = self.get(&format!("/issue/4000-{issue_id}/"), &[("field_list", "volume")])?;
+        Ok(found.volume)
+    }
+
+    /// A series' newest issues, newest first: up to 100, which covers
+    /// years of a monthly series.
+    pub fn latest_issues(&mut self, volume_id: u64) -> Result<Vec<ListedIssue>> {
+        let filter = format!("volume:{volume_id}");
+        self.get(
+            "/issues/",
+            &[
+                ("filter", &filter),
+                ("field_list", "id,issue_number,name,cover_date,store_date,site_detail_url"),
+                ("sort", "cover_date:desc"),
+                ("limit", "100"),
+            ],
+        )
     }
 
     fn get<T: DeserializeOwned>(&mut self, path: &str, params: &[(&str, &str)]) -> Result<T> {

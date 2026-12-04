@@ -11,11 +11,11 @@ use crate::comicvine::Lookup;
 use crate::convert::{self, CompressOptions, Rewrite};
 use crate::jobs::{self, JobEvent, JobHandle, JobKind, JobReport};
 use crate::library::scanner::{self, ScanEvent, ScanHandle, ScanReport};
-use crate::library::{ComicRecord, Database, LibraryKind, Root, kind_of, stats};
+use crate::library::{ComicRecord, Database, LibraryKind, Root, kind_of, pull_list, stats};
 use crate::ui::{
     AboutDialog, AddFolderDialog, AddFolderOutcome, AniListDialog, AniListTarget, ComicAction, ComicGrid, ComicTable, ComicVineDialog, ComicVineTarget, ComicView, CompressDialog, CompressOutcome,
     DetailsPane, EditorOutcome, ErrorsDialog, FieldValues, FolderTree, HealthDialog, HealthOutcome, InfoEditor, PageEditor,
-    PageEditorOutcome, QuitOutcome, Scope, ScrapeOutcome,
+    PageEditorOutcome, PullListDialog, PullListOutcome, QuitOutcome, Scope, ScrapeOutcome,
     ArcsOutcome, Selection, SeriesCheckDialog, SeriesCheckOutcome, SettingsDialog, SettingsOutcome, StatsDialog,
     StoryArcsDialog, ToastKind, Toasts,
     TreeAction, comic_grid, progress_bar,
@@ -25,7 +25,7 @@ use crate::icons::{self, Tone};
 use crate::settings::{Settings, ViewMode};
 use crate::theme;
 use crate::thumbnails::Thumbnails;
-use crate::util::{format_bytes, now_secs, open_in_file_manager};
+use crate::util::{format_bytes, now_secs, open_in_file_manager, today};
 
 /// Width of the details pane, including its margins.
 const DETAILS_WIDTH: f32 = 320.0;
@@ -67,6 +67,7 @@ pub struct PullboxApp {
     series_check: Option<SeriesCheckDialog>,
     health: Option<HealthDialog>,
     page_editor: Option<PageEditor>,
+    pull_list: Option<PullListDialog>,
     stats: Option<StatsDialog>,
     story_arcs: Option<StoryArcsDialog>,
     about: Option<AboutDialog>,
@@ -145,6 +146,7 @@ impl PullboxApp {
             series_check: None,
             health: None,
             page_editor: None,
+            pull_list: None,
             stats: None,
             story_arcs: None,
             about: None,
@@ -172,7 +174,24 @@ impl PullboxApp {
         self.comics = self.db.all_comics()?;
         self.recent_since = now_secs() - i64::from(self.settings.recent_days) * 86_400;
         self.tree = FolderTree::build(&self.roots, &self.comics, self.recent_since);
+        self.update_pull_count()?;
+        if let Some(pull_list) = &mut self.pull_list {
+            pull_list.update_comics(&self.db, &self.comics)?;
+        }
         self.refresh_visible();
+        Ok(())
+    }
+
+    /// Counts the pull list's new issues for the sidebar.
+    fn update_pull_count(&mut self) -> Result<()> {
+        let follows = self.db.follows()?;
+        let count = if follows.is_empty() {
+            0
+        } else {
+            let owned = pull_list::owned_issues(&self.comics);
+            pull_list::report(&follows, &self.db.pull_issues()?, &owned, &today()).new_count()
+        };
+        self.tree.set_pull_count(count);
         Ok(())
     }
 
@@ -500,6 +519,9 @@ impl PullboxApp {
                 }
                 let recent_changed = settings.recent_days != self.settings.recent_days;
                 self.settings = settings;
+                if let Some(pull_list) = &mut self.pull_list {
+                    pull_list.set_api_key(self.settings.comicvine_api_key.clone());
+                }
                 let saved = self.settings.save();
                 self.report_error(saved);
                 if recent_changed {
@@ -595,6 +617,43 @@ impl PullboxApp {
                 self.start_job(ctx, JobKind::EditPages, vec![path], work);
             }
             Some(PageEditorOutcome::Cancel) => self.page_editor = None,
+            None => {}
+        }
+    }
+
+    // ----- pull list -----
+
+    fn open_pull_list(&mut self, ctx: &egui::Context) {
+        if self.pull_list.is_some() {
+            return;
+        }
+        let dialog = PullListDialog::new(
+            &self.db,
+            self.db_path.clone(),
+            self.comics.clone(),
+            &self.roots,
+            self.settings.comicvine_api_key.clone(),
+            self.settings.comicvine_ignored_publishers.clone(),
+            ctx,
+        );
+        match dialog {
+            Ok(dialog) => self.pull_list = Some(dialog),
+            Err(e) => self.report_error(Err(e)),
+        }
+    }
+
+    fn show_pull_list(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = &mut self.pull_list else { return };
+        match dialog.show(ctx, &self.db) {
+            Some(PullListOutcome::Changed) => {
+                let counted = self.update_pull_count();
+                self.report_error(counted);
+            }
+            Some(PullListOutcome::OpenSettings) => {
+                let message = "Enter your ComicVine API key to check the pull list.".to_owned();
+                self.settings_dialog = Some(SettingsDialog::new(self.settings.clone(), Some(message)));
+            }
+            Some(PullListOutcome::Close) => self.pull_list = None,
             None => {}
         }
     }
@@ -878,6 +937,7 @@ impl PullboxApp {
             TreeAction::CheckSeries(folder) => self.open_series_check(ctx, folder),
             TreeAction::Stats(folder) => self.open_stats(folder),
             TreeAction::CheckArchives(folder) => self.open_health(ctx, folder),
+            TreeAction::PullList => self.open_pull_list(ctx),
             TreeAction::StoryArcs(folder) => self.open_story_arcs(&folder),
             TreeAction::RemoveRoot(root) => self.remove_root(&root),
             TreeAction::SetKind(root, kind) => self.set_root_kind(&root, kind),
@@ -919,6 +979,10 @@ impl PullboxApp {
                 if ui.add_enabled(can_check, icons::button("view-statistics", "", "Check Series…")).clicked() {
                     ui.close();
                     self.open_series_check(ui.ctx(), None);
+                }
+                if ui.add_enabled(can_check, icons::button("bookmarks", "", "Pull List…")).clicked() {
+                    ui.close();
+                    self.open_pull_list(ui.ctx());
                 }
                 if ui.add_enabled(can_check, icons::button("checkmark", "", "Check Archives…")).clicked() {
                     ui.close();
@@ -1267,6 +1331,7 @@ impl eframe::App for PullboxApp {
         self.show_errors_dialog(&ctx);
         self.show_series_check(&ctx);
         self.show_health(&ctx);
+        self.show_pull_list(&ctx);
         self.show_page_editor(&ctx);
         if let Some(stats) = &mut self.stats && !stats.show(&ctx) {
             self.stats = None;

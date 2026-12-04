@@ -7,14 +7,16 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::model::{ComicMeta, ComicRecord, LibraryKind, Root};
+use super::pull_list::{Follow, SeriesKey};
 use crate::archive::Format;
+use crate::comicvine::ListedIssue;
 
 /// Tables of extra facts about comics, keyed by path. Their rows follow a
 /// comic when it's renamed and go when it leaves the library.
 const COMIC_DATA_TABLES: [&str; 2] = ["collects", "original_sizes"];
 
 /// Bump when the schema changes and add a step to `migrate`.
-const SCHEMA_VERSION: i32 = 7;
+const SCHEMA_VERSION: i32 = 8;
 
 pub struct Database {
     conn: Connection,
@@ -120,6 +122,30 @@ impl Database {
                  UPDATE comics SET modified = 0;",
             )?;
         }
+        if version < 8 {
+            // The pull list. A series is keyed by its name and volume as
+            // tagged, the volume as text so "none" can be part of the key.
+            self.conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS follows (
+                     series    TEXT NOT NULL,
+                     volume    TEXT NOT NULL,
+                     cv_volume INTEGER,
+                     cv_name   TEXT NOT NULL DEFAULT '',
+                     checked   INTEGER,
+                     PRIMARY KEY (series, volume)
+                 );
+                 CREATE TABLE IF NOT EXISTS pull_issues (
+                     id         INTEGER PRIMARY KEY,
+                     cv_volume  INTEGER NOT NULL,
+                     number     TEXT NOT NULL,
+                     name       TEXT,
+                     cover_date TEXT,
+                     store_date TEXT,
+                     url        TEXT NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS pull_issues_volume ON pull_issues (cv_volume);",
+            )?;
+        }
         // Never lower the version: a newer build may have upgraded the database.
         if version < SCHEMA_VERSION {
             self.conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -203,6 +229,103 @@ impl Database {
             )?;
         }
         Ok(())
+    }
+
+    // ----- pull list -----
+
+    pub fn follows(&self) -> Result<Vec<Follow>> {
+        let mut stmt = self.conn.prepare("SELECT series, volume, cv_volume, cv_name, checked FROM follows ORDER BY series, volume")?;
+        let follows = stmt
+            .query_map([], |r| {
+                Ok(Follow {
+                    key: SeriesKey { series: r.get(0)?, volume: r.get::<_, String>(1)?.parse().ok() },
+                    cv_volume: r.get::<_, Option<i64>>(2)?.map(|id| id as u64),
+                    cv_name: r.get(3)?,
+                    checked: r.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(follows)
+    }
+
+    pub fn follow(&self, key: &SeriesKey) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO follows (series, volume) VALUES (?1, ?2)",
+            params![key.series, volume_text(key)],
+        )?;
+        Ok(())
+    }
+
+    pub fn unfollow(&self, key: &SeriesKey) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM follows WHERE series = ?1 AND volume = ?2", params![key.series, volume_text(key)])?;
+        // Issues of series no longer followed aren't needed.
+        self.conn
+            .execute("DELETE FROM pull_issues WHERE cv_volume NOT IN (SELECT cv_volume FROM follows WHERE cv_volume IS NOT NULL)", [])?;
+        Ok(())
+    }
+
+    /// Records which ComicVine series a followed series is.
+    pub fn set_follow_volume(&self, key: &SeriesKey, cv_volume: u64, cv_name: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE follows SET cv_volume = ?3, cv_name = ?4 WHERE series = ?1 AND volume = ?2",
+            params![key.series, volume_text(key), cv_volume as i64, cv_name],
+        )?;
+        Ok(())
+    }
+
+    /// Replaces the issues stored for a ComicVine series, and marks the
+    /// series following it as checked at `now`.
+    pub fn save_pull_issues(&mut self, cv_volume: u64, issues: &[ListedIssue], now: i64) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM pull_issues WHERE cv_volume = ?1", [cv_volume as i64])?;
+        {
+            let mut insert = tx.prepare(
+                "INSERT OR REPLACE INTO pull_issues (id, cv_volume, number, name, cover_date, store_date, url)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            for i in issues {
+                insert.execute(params![
+                    i.id as i64,
+                    cv_volume as i64,
+                    i.issue_number,
+                    i.name,
+                    i.cover_date,
+                    i.store_date,
+                    i.site_detail_url
+                ])?;
+            }
+        }
+        tx.execute("UPDATE follows SET checked = ?2 WHERE cv_volume = ?1", params![cv_volume as i64, now])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The stored issues of each ComicVine series, newest first.
+    pub fn pull_issues(&self) -> Result<HashMap<u64, Vec<ListedIssue>>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT cv_volume, id, number, name, cover_date, store_date, url FROM pull_issues
+             ORDER BY cover_date DESC, id DESC",
+        )?;
+        let mut issues: HashMap<u64, Vec<ListedIssue>> = HashMap::new();
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)? as u64,
+                ListedIssue {
+                    id: r.get::<_, i64>(1)? as u64,
+                    issue_number: r.get(2)?,
+                    name: r.get(3)?,
+                    cover_date: r.get(4)?,
+                    store_date: r.get(5)?,
+                    site_detail_url: r.get(6)?,
+                },
+            ))
+        })?;
+        for row in rows {
+            let (volume, issue) = row?;
+            issues.entry(volume).or_default().push(issue);
+        }
+        Ok(issues)
     }
 
     // ----- compression savings -----
@@ -345,6 +468,10 @@ fn record_from_row(r: &Row) -> rusqlite::Result<ComicRecord> {
 }
 
 /// Paths are stored as UTF-8 text; non-UTF-8 paths are rejected.
+fn volume_text(key: &SeriesKey) -> String {
+    key.volume.map(|v| v.to_string()).unwrap_or_default()
+}
+
 fn path_str(path: &Path) -> Result<&str> {
     path.to_str()
         .with_context(|| format!("path is not valid UTF-8: {}", path.display()))
@@ -369,6 +496,39 @@ mod tests {
     fn record(path: &str, added: i64) -> ComicRecord {
         let summary = Summary { format: Format::Cbz, page_count: 1, recompressible_pages: 1, comic_info: None };
         ComicRecord::from_summary(PathBuf::from(path), 1, 1, added, summary)
+    }
+
+    #[test]
+    fn follows_series_and_stores_their_issues() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(&dir.path().join("library.db")).unwrap();
+        let batgirl = SeriesKey { series: "Batgirl".into(), volume: Some(2024) };
+        let robin = SeriesKey { series: "Robin".into(), volume: None };
+        db.follow(&batgirl).unwrap();
+        db.follow(&robin).unwrap();
+        db.follow(&robin).unwrap();
+        db.set_follow_volume(&batgirl, 160861, "Batgirl").unwrap();
+
+        let issue = ListedIssue {
+            id: 1,
+            issue_number: "25".into(),
+            name: Some("Father".into()),
+            cover_date: Some("2027-01-01".into()),
+            store_date: None,
+            site_detail_url: "https://comicvine.gamespot.com/x/4000-1/".into(),
+        };
+        db.save_pull_issues(160861, std::slice::from_ref(&issue), 1000).unwrap();
+
+        let follows = db.follows().unwrap();
+        assert_eq!(follows.len(), 2);
+        assert_eq!(follows[0].key, batgirl);
+        assert_eq!((follows[0].cv_volume, follows[0].checked), (Some(160861), Some(1000)));
+        assert_eq!(follows[1].key, robin, "a series without a volume round-trips");
+        assert_eq!(db.pull_issues().unwrap()[&160861], [issue]);
+
+        db.unfollow(&batgirl).unwrap();
+        assert_eq!(db.follows().unwrap().len(), 1);
+        assert!(db.pull_issues().unwrap().is_empty(), "its issues go too");
     }
 
     #[test]

@@ -42,6 +42,8 @@ pub enum TreeAction {
     /// Organise the manga in a folder into story arcs.
     StoryArcs(PathBuf),
     RemoveRoot(PathBuf),
+    /// Open the pull list of followed series.
+    PullList,
     /// Change what a library folder holds.
     SetKind(PathBuf, LibraryKind),
     OpenInFileManager(PathBuf),
@@ -53,6 +55,8 @@ pub struct FolderTree {
     total: usize,
     /// Comics added since the "Recently Added" cutoff.
     recent: usize,
+    /// New issues on the pull list.
+    pull_new: usize,
 }
 
 struct FolderNode {
@@ -91,7 +95,11 @@ impl FolderTree {
             .collect();
 
         let recent = comics.iter().filter(|c| c.added >= recent_since).count();
-        Self { roots, total: comics.len(), recent }
+        Self { roots, total: comics.len(), recent, pull_new: 0 }
+    }
+
+    pub fn set_pull_count(&mut self, new_issues: usize) {
+        self.pull_new = new_issues;
     }
 
     /// Draws the tree. A non-empty `filter` shows only folders whose name
@@ -133,6 +141,12 @@ impl FolderTree {
                     ui.close();
                 }
             });
+        }
+        // Opens a window rather than showing comics, so it's never selected.
+        let pull = entry_label(ui, false, "bookmarks", "Pull List", self.pull_new)
+            .on_hover_text("New and upcoming issues of the series you follow, from ComicVine");
+        if pull.clicked() {
+            action = Some(TreeAction::PullList);
         }
         ui.separator();
 

@@ -37,6 +37,29 @@ pub fn format_date_time(secs: i64) -> String {
     }
 }
 
+/// A ComicVine date (`2026-11-04`) as e.g. `4 Nov 2026`, with the month
+/// in the user's language. Anything else is returned as it is.
+pub fn format_day(date: &str) -> String {
+    match chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d") {
+        Ok(day) => day.format_localized("%-d %b %Y", user_locale()).to_string(),
+        Err(_) => date.to_owned(),
+    }
+}
+
+/// A month as e.g. `Jan 2027`, in the user's language.
+pub fn format_month(year: i32, month: i32) -> String {
+    let day = u32::try_from(month).ok().and_then(|m| chrono::NaiveDate::from_ymd_opt(year, m, 1));
+    match day {
+        Some(day) => day.format_localized("%b %Y", user_locale()).to_string(),
+        None => year.to_string(),
+    }
+}
+
+/// Today's local date as `YYYY-MM-DD`, comparable with ComicVine's dates.
+pub fn today() -> String {
+    chrono::Local::now().format("%Y-%m-%d").to_string()
+}
+
 /// The locale's date and time formats, with a four-digit year and no seconds.
 fn date_time_format(locale: Locale) -> String {
     let date = pure_rust_locales::locale_match!(locale => LC_TIME::D_FMT).replace("%y", "%Y");
