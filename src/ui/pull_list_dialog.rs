@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-use egui::RichText;
+use egui::{RichText, vec2};
 
 use super::widgets::{loading, search_field, section, window_header};
 use crate::comicvine::ListedIssue;
@@ -13,7 +13,7 @@ use crate::library::pull_check::{self, CheckEvent, CheckHandle, Target};
 use crate::library::pull_list::{self, Follow, Report, SeriesKey, Suggestion};
 use crate::library::{ComicRecord, Database, Root};
 use crate::theme;
-use crate::util::{format_day, format_month, now_secs, today};
+use crate::util::{format_day, format_month, natural_cmp, now_secs, today};
 
 /// Checked longer ago than this, the list is checked again when opened.
 const STALE_AFTER_SECS: i64 = 12 * 3600;
@@ -65,10 +65,15 @@ impl PullListDialog {
         ctx: &egui::Context,
     ) -> anyhow::Result<Self> {
         let mut series = pull_list::suggestions(&comics, roots, &HashSet::new(), (0, 0));
-        // Recent first (as suggestions are), the rest by name.
+        // Those still coming out first, as suggestions are, then the rest;
+        // each by name.
         let since = recent_since();
         let split = series.iter().position(|s| s.latest < since).unwrap_or(series.len());
-        series[split..].sort_by(|a, b| a.key.cmp(&b.key));
+        let by_name = |a: &Suggestion, b: &Suggestion| {
+            natural_cmp(&a.key.series.to_lowercase(), &b.key.series.to_lowercase()).then(a.key.volume.cmp(&b.key.volume))
+        };
+        series[..split].sort_by(by_name);
+        series[split..].sort_by(by_name);
 
         let mut dialog = Self {
             db_path,
@@ -336,27 +341,59 @@ impl PullListDialog {
                  untick any you've stopped reading.",
             );
         } else {
-            ui.label("Tick the series to follow. Those with an issue from the last six months come first.");
+            ui.label("Tick the series to follow.");
         }
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            search_field(ui, &mut choosing.filter, "pull_list_filter", "Filter series…", 240.0);
-            ui.weak(format!("{} ticked", choosing.picked.len()));
-        });
-        ui.separator();
 
         let needle = choosing.filter.trim().to_lowercase();
         let since = recent_since();
         let shown: Vec<&Suggestion> =
             self.series.iter().filter(|s| needle.is_empty() || s.key.series.to_lowercase().contains(&needle)).collect();
+        ui.horizontal(|ui| {
+            search_field(ui, &mut choosing.filter, "pull_list_filter", "Filter series…", 240.0);
+            let scope = if needle.is_empty() { "every series" } else { "the series shown" };
+            if ui.button("Tick All").on_hover_text(format!("Tick {scope}")).clicked() {
+                choosing.picked.extend(shown.iter().map(|s| s.key.clone()));
+            }
+            if ui.button("Untick All").on_hover_text(format!("Untick {scope}")).clicked() {
+                for series in &shown {
+                    choosing.picked.remove(&series.key);
+                }
+            }
+            ui.weak(format!("{} ticked", choosing.picked.len()));
+        });
+        ui.separator();
+
+        // The two groups, each under a heading.
+        let recent = shown.iter().filter(|s| s.latest >= since).count();
+        let mut rows: Vec<Row> = Vec::with_capacity(shown.len() + 2);
+        if recent > 0 {
+            rows.push(Row::Heading(format!("Issue in the last six months ({recent})")));
+        }
+        rows.extend(shown[..recent].iter().map(|s| Row::Series(s)));
+        if recent < shown.len() {
+            rows.push(Row::Heading(format!("Older ({})", shown.len() - recent)));
+        }
+        rows.extend(shown[recent..].iter().map(|s| Row::Series(s)));
+
         let row_height = ui.spacing().interact_size.y.max(ui.text_style_height(&egui::TextStyle::Body));
         let list_height = (ui.available_height() - 48.0).max(120.0);
         egui::ScrollArea::vertical().max_height(list_height).auto_shrink(false).show_rows(
             ui,
             row_height,
-            shown.len(),
-            |ui, rows| {
-                for series in &shown[rows] {
+            rows.len(),
+            |ui, range| {
+                for row in &rows[range] {
+                    let series = match row {
+                        Row::Heading(text) => {
+                            let left = egui::Layout::left_to_right(egui::Align::Center);
+                            ui.allocate_ui_with_layout(vec2(ui.available_width(), row_height), left, |ui| {
+                                ui.label(RichText::new(text.to_uppercase()).small().family(theme::bold()).weak());
+                            });
+                            continue;
+                        }
+                        Row::Series(series) => series,
+                    };
                     ui.horizontal(|ui| {
                         let mut ticked = choosing.picked.contains(&series.key);
                         if ui.checkbox(&mut ticked, series.key.label()).changed() {
@@ -388,7 +425,7 @@ impl PullListDialog {
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let label = if first_time { format!("Follow {count} Series") } else { "Save".to_owned() };
-                done = ui.button(label).clicked();
+                done = ui.add_enabled(!first_time || count > 0, egui::Button::new(label)).clicked();
                 cancel = !first_time && ui.button("Cancel").clicked();
             });
         });
@@ -419,6 +456,12 @@ impl PullListDialog {
         }
         self.reload(db)
     }
+}
+
+/// A line in the list of series to choose from.
+enum Row<'a> {
+    Heading(String),
+    Series(&'a Suggestion),
 }
 
 /// An issue as a link to its ComicVine page, with its release date.
