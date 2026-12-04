@@ -74,7 +74,7 @@ fn encode_replacing(src: &Path, options: CompressOptions) -> Result<bool> {
     let grey = if options.lossless { grey_copy(src) } else { None };
     let input = grey.as_ref().map_or(src, NamedTempFile::path);
 
-    if !run_avifenc(input, &dst, options) {
+    if !run_avifenc(input, &dst, options, grey.is_some()) {
         let _ = fs::remove_file(&dst);
         return Ok(false);
     }
@@ -90,8 +90,7 @@ fn encode_replacing(src: &Path, options: CompressOptions) -> Result<bool> {
 }
 
 /// A one-channel PNG copy of `src` if every pixel in it is an opaque grey,
-/// which avifenc then encodes as YUV400. Pages already stored as grey are
-/// left to avifenc, which picks YUV400 for them itself.
+/// to encode as YUV400. Pages already stored as grey need no copy.
 fn grey_copy(src: &Path) -> Option<NamedTempFile> {
     let image = ImageReader::open(src).ok()?.with_guessed_format().ok()?.decode().ok()?;
     let (width, height) = (image.width(), image.height());
@@ -112,9 +111,14 @@ fn grey_copy(src: &Path) -> Option<NamedTempFile> {
     Some(file)
 }
 
-fn run_avifenc(src: &Path, dst: &Path, options: CompressOptions) -> bool {
+/// `grey` asks for a single grey plane (YUV400). Newer avifenc picks that
+/// for grey PNGs by itself, but older ones, as in the AppImage, may not.
+fn run_avifenc(src: &Path, dst: &Path, options: CompressOptions, grey: bool) -> bool {
     let mut cmd = tool("avifenc");
     cmd.args(["-j", "1"]);
+    if grey {
+        cmd.args(["-y", "400"]);
+    }
     if options.lossless {
         cmd.arg("--lossless");
     } else {
@@ -173,7 +177,7 @@ mod tests {
         let lossless = CompressOptions { lossless: true, ..CompressOptions::default() };
 
         let rgb = dir.path().join("rgb.avif");
-        assert!(run_avifenc(&src, &rgb, lossless));
+        assert!(run_avifenc(&src, &rgb, lossless, false));
         assert!(encode_replacing(&src, lossless).unwrap(), "should replace the PNG");
         let grey = dir.path().join("001.avif");
 
