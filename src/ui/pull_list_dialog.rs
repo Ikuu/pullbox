@@ -10,7 +10,7 @@ use egui::{RichText, vec2};
 use super::widgets::{loading, search_field, section, window_header};
 use crate::comicvine::ListedIssue;
 use crate::library::pull_check::{self, CheckEvent, CheckHandle, Target};
-use crate::library::pull_list::{self, Follow, Owned, Report, SeriesKey, Suggestion};
+use crate::library::pull_list::{self, Follow, Following, Owned, Report, SeriesKey, Suggestion};
 use crate::library::{ComicRecord, Database, Root};
 use crate::theme;
 use crate::util::{format_day, format_month, natural_cmp, now_secs, today};
@@ -317,17 +317,18 @@ impl PullListDialog {
             }
         }
 
-        ui.add_space(12.0);
-        let mut footer = Vec::new();
-        if report.up_to_date > 0 {
-            footer.push(format!("{} series up to date", report.up_to_date));
-        }
-        let unchecked = report.unchecked.iter().filter(|k| !self.failures.contains_key(*k)).count();
-        if unchecked > 0 && self.check.is_none() {
-            footer.push(format!("{unchecked} not checked yet"));
-        }
-        if !footer.is_empty() {
-            ui.weak(format!("{}.", footer.join(", ")));
+        if !report.following.is_empty() {
+            section(ui, &format!("Following ({})", report.following.len()));
+            for following in &report.following {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(following.key.label());
+                    let (text, color) = following_status(following, self.failures.contains_key(&following.key));
+                    match color {
+                        Some(color) => ui.colored_label(color, text),
+                        None => ui.weak(text),
+                    };
+                });
+            }
         }
         if self.follows.is_empty() {
             ui.label("You're not following any series yet. Choose Series… to pick some.");
@@ -493,6 +494,41 @@ fn issue_row(ui: &mut egui::Ui, series: Option<&SeriesKey>, issue: &ListedIssue)
             ui.weak(format!("out {release}"));
         }
     });
+}
+
+/// Where the library is up to with a followed series, and whether to draw
+/// attention to it.
+fn following_status(following: &Following, failed: bool) -> (String, Option<egui::Color32>) {
+    let palette = theme::palette();
+    if failed {
+        return ("couldn't be checked".to_owned(), Some(palette.negative));
+    }
+    if !following.checked {
+        return ("not checked yet".to_owned(), None);
+    }
+    let out = |issue: &ListedIssue| {
+        let date = issue.store_date.as_deref().or(issue.cover_date.as_deref()).map(format_day);
+        match date {
+            Some(date) => format!("#{} (out {date})", issue.issue_number),
+            None => format!("#{}", issue.issue_number),
+        }
+    };
+    match (&following.newest_owned, &following.newest_out) {
+        (_, None) => ("nothing out on ComicVine yet".to_owned(), None),
+        (Some(owned), Some(newest)) if following.new == 0 => {
+            let text = if owned.id == newest.id { format!("up to date with {}", out(newest)) } else { format!("up to date: you have {}", out(owned)) };
+            (text, Some(palette.positive))
+        }
+        (owned, Some(newest)) => {
+            let have = owned.as_ref().map_or("none of its recent issues".to_owned(), |o| format!("#{}", o.issue_number));
+            let new = match following.new {
+                0 => String::new(),
+                1 => ", 1 new".to_owned(),
+                n => format!(", {n} new"),
+            };
+            (format!("you have {have}, newest is {}{new}", out(newest)), following.new.gt(&0).then_some(palette.neutral))
+        }
+    }
 }
 
 /// "#3, #5 and #8".

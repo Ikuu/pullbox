@@ -189,6 +189,20 @@ pub struct Report {
     pub up_to_date: usize,
     /// Followed series whose issues haven't been fetched yet.
     pub unchecked: Vec<SeriesKey>,
+    /// Every followed series, by name.
+    pub following: Vec<Following>,
+}
+
+/// Where the library is up to with a followed series.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Following {
+    pub key: SeriesKey,
+    pub checked: bool,
+    /// The newest issue on ComicVine that the library has.
+    pub newest_owned: Option<ListedIssue>,
+    /// The newest issue on ComicVine that's out.
+    pub newest_out: Option<ListedIssue>,
+    pub new: usize,
 }
 
 impl Report {
@@ -206,7 +220,22 @@ pub fn report(
     let none = Owned::new();
     let mut report = Report::default();
     for follow in follows {
-        let Some(listed) = follow.cv_volume.filter(|_| follow.checked.is_some()).and_then(|v| issues.get(&v)) else {
+        let listed = follow.cv_volume.filter(|_| follow.checked.is_some()).and_then(|v| issues.get(&v));
+        let series_owned = owned.get(&follow.key).unwrap_or(&none);
+        let release = |i: &&ListedIssue| i.store_date.clone().or(i.cover_date.clone());
+        let all = listed.map(Vec::as_slice).unwrap_or_default();
+        report.following.push(Following {
+            key: follow.key.clone(),
+            checked: follow.checked.is_some(),
+            newest_owned: all.iter().filter(|i| is_owned(i, series_owned)).max_by_key(|i| (i.cover_date.clone(), i.id)).cloned(),
+            newest_out: all
+                .iter()
+                .filter(|i| release(i).is_some_and(|date| date.as_str() <= today))
+                .max_by_key(|i| (i.cover_date.clone(), i.id))
+                .cloned(),
+            new: status(all, series_owned, today).new.len(),
+        });
+        let Some(listed) = listed else {
             if follow.checked.is_none() {
                 report.unchecked.push(follow.key.clone());
             } else {
@@ -226,6 +255,7 @@ pub fn report(
             report.series.push(SeriesReport { key: follow.key.clone(), new: cloned(&status.new), missing: cloned(&status.missing) });
         }
     }
+    report.following.sort_by(|a, b| crate::util::natural_cmp(&a.key.series.to_lowercase(), &b.key.series.to_lowercase()));
     let newest = |s: &SeriesReport| s.new.last().and_then(|i| i.store_date.clone().or(i.cover_date.clone()));
     report.series.sort_by(|a, b| newest(b).cmp(&newest(a)).then_with(|| a.key.cmp(&b.key)));
     report.upcoming.sort_by(|(_, a), (_, b)| {
@@ -397,6 +427,15 @@ mod tests {
         assert_eq!(r.upcoming[0].1.issue_number, "6");
         assert_eq!(r.up_to_date, 1);
         assert_eq!(r.unchecked, [key("D")]);
+
+        // Every followed series is listed, with where the library is up to.
+        let names: Vec<&str> = r.following.iter().map(|f| f.key.series.as_str()).collect();
+        assert_eq!(names, ["A", "B", "C", "D"]);
+        let a = &r.following[0];
+        assert_eq!((a.newest_owned.as_ref().map(|i| i.id), a.newest_out.as_ref().map(|i| i.id), a.new), (Some(12), Some(11), 1));
+        let c = &r.following[2];
+        assert_eq!((c.newest_owned.as_ref().map(|i| i.id), c.newest_out.as_ref().map(|i| i.id), c.new), (Some(31), Some(31), 0));
+        assert!(!r.following[3].checked);
     }
 
     #[test]
