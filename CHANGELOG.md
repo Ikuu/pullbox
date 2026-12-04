@@ -5,6 +5,11 @@ section as its GitHub release notes, followed by
 `packaging/release-install.md`. Keep each entry on one line: GitHub shows
 line breaks in release notes as they are.
 
+## 0.5.3 – 2026-12-04
+
+### Changes
+- The pull list lists every series you follow under Following, with where you're up to: up to date with the newest issue and when it came out, how many new issues you're behind, or not checked yet. Before, series with nothing new were only counted
+
 ## 0.5.2 – 2026-12-04
 
 ### Bug Fixes
