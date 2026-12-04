@@ -5,6 +5,15 @@ section as its GitHub release notes, followed by
 `packaging/release-install.md`. Keep each entry on one line: GitHub shows
 line breaks in release notes as they are.
 
+## 0.5.1 – 2026-12-04
+
+### Changes
+- Choosing pull list series: the list is split into series with an issue from the last six months and older ones, each under a heading and sorted by name, and Tick All and Untick All tick or untick every series shown (only those matching the filter, if there is one)
+- "Already compressed" now says why: comics whose pages are all AVIF, WebP or GIF aren't re-encoded. The Compress dialog says the same when you hover over the skipped count, and no longer suggests lossless greyscale shrinks JPEG pages
+
+### Bug Fixes
+- Fixed series names starting with a lowercase letter, such as w0rldtr33, being listed after every other series when choosing pull list series
+
 ## 0.5.0 – 2026-12-04
 
 ### Additions
