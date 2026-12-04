@@ -8,13 +8,14 @@ use anyhow::Result;
 use crate::anilist::MangaLookup;
 use crate::archive::{self, Format};
 use crate::comicvine::Lookup;
-use crate::convert::{self, CompressOptions};
+use crate::convert::{self, CompressOptions, Rewrite};
 use crate::jobs::{self, JobEvent, JobHandle, JobKind, JobReport};
 use crate::library::scanner::{self, ScanEvent, ScanHandle, ScanReport};
 use crate::library::{ComicRecord, Database, LibraryKind, Root, kind_of, stats};
 use crate::ui::{
     AboutDialog, AddFolderDialog, AddFolderOutcome, AniListDialog, AniListTarget, ComicAction, ComicGrid, ComicTable, ComicVineDialog, ComicVineTarget, ComicView, CompressDialog, CompressOutcome,
-    DetailsPane, EditorOutcome, ErrorsDialog, FieldValues, FolderTree, InfoEditor, QuitOutcome, Scope, ScrapeOutcome,
+    DetailsPane, EditorOutcome, ErrorsDialog, FieldValues, FolderTree, HealthDialog, HealthOutcome, InfoEditor, PageEditor,
+    PageEditorOutcome, QuitOutcome, Scope, ScrapeOutcome,
     ArcsOutcome, Selection, SeriesCheckDialog, SeriesCheckOutcome, SettingsDialog, SettingsOutcome, StatsDialog,
     StoryArcsDialog, ToastKind, Toasts,
     TreeAction, comic_grid, progress_bar,
@@ -64,6 +65,8 @@ pub struct PullboxApp {
     settings_dialog: Option<SettingsDialog>,
     compress_dialog: Option<CompressDialog>,
     series_check: Option<SeriesCheckDialog>,
+    health: Option<HealthDialog>,
+    page_editor: Option<PageEditor>,
     stats: Option<StatsDialog>,
     story_arcs: Option<StoryArcsDialog>,
     about: Option<AboutDialog>,
@@ -140,6 +143,8 @@ impl PullboxApp {
             settings_dialog: None,
             compress_dialog: None,
             series_check: None,
+            health: None,
+            page_editor: None,
             stats: None,
             story_arcs: None,
             about: None,
@@ -565,6 +570,59 @@ impl PullboxApp {
         }
     }
 
+    // ----- pages and archive health -----
+
+    fn open_page_editor(&mut self, ctx: &egui::Context, path: &Path) {
+        if self.job_running() {
+            return;
+        }
+        match PageEditor::open(path, ctx) {
+            Ok(editor) => self.page_editor = Some(editor),
+            Err(e) => self.report_error(Err(e)),
+        }
+    }
+
+    fn show_page_editor(&mut self, ctx: &egui::Context) {
+        let Some(editor) = &mut self.page_editor else { return };
+        match editor.show(ctx) {
+            Some(PageEditorOutcome::Save { path, pages }) => {
+                self.page_editor = None;
+                if self.job_running() {
+                    return;
+                }
+                let rewrite = Rewrite { pages: Some(pages), remove_junk: false };
+                let work = move |path: &Path| ComicRecord::load(&convert::rewrite_cbz(path, &rewrite)?);
+                self.start_job(ctx, JobKind::EditPages, vec![path], work);
+            }
+            Some(PageEditorOutcome::Cancel) => self.page_editor = None,
+            None => {}
+        }
+    }
+
+    /// Checks the archives in `folder` (and its subfolders), or the whole library.
+    fn open_health(&mut self, ctx: &egui::Context, folder: Option<PathBuf>) {
+        let comics = self.comics_under(folder.as_deref()).into_iter().map(|c| (c.path, c.format)).collect();
+        self.health = Some(HealthDialog::new(scope_label(folder.as_deref()), comics, ctx));
+    }
+
+    fn show_health(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = &mut self.health else { return };
+        match dialog.show(ctx) {
+            Some(HealthOutcome::Show(path)) => self.show_comic(&path),
+            Some(HealthOutcome::EditPages(path)) => self.open_page_editor(ctx, &path),
+            Some(HealthOutcome::Fix(paths)) => {
+                if self.job_running() {
+                    return;
+                }
+                let rewrite = Rewrite { pages: None, remove_junk: true };
+                let work = move |path: &Path| ComicRecord::load(&convert::rewrite_cbz(path, &rewrite)?);
+                self.start_job(ctx, JobKind::FixArchives, paths, work);
+            }
+            Some(HealthOutcome::Close) => self.health = None,
+            None => {}
+        }
+    }
+
     // ----- background jobs -----
 
     /// True (with a status message) if a job is already running.
@@ -587,6 +645,7 @@ impl PullboxApp {
 
     fn modal_open(&self) -> bool {
         self.editor.is_some()
+            || self.page_editor.is_some()
             || self.compress_dialog.is_some()
             || self.comicvine_dialog.is_some()
             || self.anilist_dialog.is_some()
@@ -818,6 +877,7 @@ impl PullboxApp {
             TreeAction::Refresh(folder) => self.refresh(ctx, folder),
             TreeAction::CheckSeries(folder) => self.open_series_check(ctx, folder),
             TreeAction::Stats(folder) => self.open_stats(folder),
+            TreeAction::CheckArchives(folder) => self.open_health(ctx, folder),
             TreeAction::StoryArcs(folder) => self.open_story_arcs(&folder),
             TreeAction::RemoveRoot(root) => self.remove_root(&root),
             TreeAction::SetKind(root, kind) => self.set_root_kind(&root, kind),
@@ -830,6 +890,7 @@ impl PullboxApp {
             ComicAction::EditInfo(paths) => self.open_editor(paths),
             ComicAction::ConvertToCbz(paths) => self.convert_to_cbz(ctx, paths),
             ComicAction::CompressAvif(paths) => self.open_compress_dialog(paths),
+            ComicAction::EditPages(path) => self.open_page_editor(ctx, &path),
             ComicAction::LookUp(paths) => self.open_lookup(ctx, paths),
             ComicAction::ShowInLibrary(path) => self.show_comic(&path),
             ComicAction::OpenInFileManager(dir) => self.open_dir(&dir),
@@ -858,6 +919,10 @@ impl PullboxApp {
                 if ui.add_enabled(can_check, icons::button("view-statistics", "", "Check Series…")).clicked() {
                     ui.close();
                     self.open_series_check(ui.ctx(), None);
+                }
+                if ui.add_enabled(can_check, icons::button("checkmark", "", "Check Archives…")).clicked() {
+                    ui.close();
+                    self.open_health(ui.ctx(), None);
                 }
                 if ui.add_enabled(can_check, icons::button("office-chart-bar", "", "Library Stats…")).clicked() {
                     ui.close();
@@ -1201,6 +1266,8 @@ impl eframe::App for PullboxApp {
         self.show_settings_dialog(&ctx);
         self.show_errors_dialog(&ctx);
         self.show_series_check(&ctx);
+        self.show_health(&ctx);
+        self.show_page_editor(&ctx);
         if let Some(stats) = &mut self.stats && !stats.show(&ctx) {
             self.stats = None;
         }

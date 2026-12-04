@@ -56,6 +56,15 @@ A desktop app for managing, tagging and compressing CBZ/CBR comic libraries.
     ]
   }
   ```
+- **Page editor**: right-click a comic and choose **Edit Pages…** to see its
+  pages, remove some (scanner credits, adverts), choose the cover and drag
+  pages into a different order. ComicInfo.xml's page count and page list are
+  kept in step.
+- **Check Archives**: finds comics that can't be read, pages that are empty or
+  aren't images, junk files (`Thumbs.db`, `__MACOSX`, `.nfo`, web links) and a
+  wrong page count, for the whole library (File menu) or one folder
+  (right-click it). Junk and page counts can be fixed from the window. A full
+  check also reads every page to find damage anywhere in a file.
 - **Convert to CBZ**: repack CBR (RAR) comics as CBZ.
 - **AVIF compression**: re-encode pages as AVIF to save space, lossy or
   lossless. A page is only replaced if the AVIF version is smaller. Lossless

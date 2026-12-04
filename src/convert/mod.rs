@@ -1,10 +1,12 @@
-//! Rewriting comics as new CBZ files: CBR → CBZ conversion and AVIF compression.
+//! Rewriting comics as new CBZ files: CBR → CBZ conversion, AVIF
+//! compression, editing pages and removing junk.
 //!
-//! Both work the same way: extract to a temporary directory, optionally
-//! transform the pages, pack a new CBZ beside the original, then move the
-//! original to the system trash.
+//! All of them write a new CBZ beside the original, then move the original
+//! to the system trash. Conversion and compression extract the archive to a
+//! temporary directory first; page edits copy entries across unchanged.
 
 mod avif;
+mod rewrite;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,6 +14,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 pub use avif::{CompressOptions, check_avifenc};
+pub use rewrite::Rewrite;
 
 use crate::archive;
 
@@ -33,6 +36,16 @@ pub fn compress_avif(path: &Path, options: CompressOptions) -> Result<PathBuf> {
     compress_avif_with(path, options, move_to_trash)
 }
 
+/// Rewrites a CBZ with its pages reordered or removed, or without junk
+/// files. Returns the new path.
+pub fn rewrite_cbz(path: &Path, rewrite: &Rewrite) -> Result<PathBuf> {
+    rewrite_cbz_with(path, rewrite, move_to_trash)
+}
+
+fn rewrite_cbz_with(path: &Path, rewrite: &Rewrite, dispose: Dispose) -> Result<PathBuf> {
+    replace_with(path, dispose, |out| rewrite::write(path, rewrite, out))
+}
+
 fn convert_to_cbz_with(path: &Path, dispose: Dispose) -> Result<PathBuf> {
     let work = tempfile::tempdir()?;
     archive::extract_all(path, work.path())?;
@@ -52,13 +65,19 @@ fn compress_avif_with(path: &Path, options: CompressOptions, dispose: Dispose) -
 /// Packs `dir` into `<original stem>.cbz` beside `original`, then disposes of
 /// `original`. Returns the new path.
 fn replace_with_cbz(original: &Path, dir: &Path, dispose: Dispose) -> Result<PathBuf> {
+    replace_with(original, dispose, |out| archive::pack_directory(dir, out))
+}
+
+/// Writes `<original stem>.cbz` beside `original` with `write`, then
+/// disposes of `original`. Returns the new path.
+fn replace_with(original: &Path, dispose: Dispose, write: impl FnOnce(&mut fs::File) -> Result<()>) -> Result<PathBuf> {
     let target = original.with_extension("cbz");
     let parent = original.parent().context("file has no parent directory")?;
     let mut temp = tempfile::Builder::new()
         .prefix(".pullbox-")
         .suffix(".cbz")
         .tempfile_in(parent)?;
-    archive::pack_directory(dir, temp.as_file_mut())?;
+    write(temp.as_file_mut())?;
     temp.as_file().set_permissions(fs::metadata(original)?.permissions())?;
 
     if target == original {
@@ -142,6 +161,17 @@ mod tests {
         assert!(convert_to_cbz_with(&cbr, fail).is_err());
         assert!(cbr.exists());
         assert!(!dir.path().join("a.cbz").exists(), "the new copy must be removed");
+    }
+
+    #[test]
+    fn rewrites_a_cbz_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let cbz = dir.path().join("a.cbz");
+        make_comic(&cbz);
+        let rewrite = Rewrite { pages: Some(vec!["003.jpg".to_owned(), "001.jpg".to_owned()]), remove_junk: false };
+        assert_eq!(rewrite_cbz_with(&cbz, &rewrite, delete).unwrap(), cbz);
+        assert_eq!(read_summary(&cbz).unwrap().page_count, 2);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "no temp files left behind");
     }
 
     #[test]

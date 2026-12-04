@@ -2,6 +2,7 @@
 
 mod cbr;
 mod cbz;
+pub mod health;
 
 use std::fs::File;
 use std::io::Read;
@@ -66,6 +67,46 @@ fn is_image_entry(name: &str) -> bool {
     IMAGE_EXTENSIONS.contains(&lower_ext(Path::new(name)).as_str())
 }
 
+/// An image that's one of the comic's pages, rather than junk such as a
+/// macOS resource fork.
+fn is_page_entry(name: &str) -> bool {
+    is_image_entry(name) && !is_junk_entry(name)
+}
+
+/// Files that are never part of a comic: operating system leftovers
+/// (`Thumbs.db`, `__MACOSX/…`) and release extras (`.nfo`, web links).
+pub fn is_junk_entry(name: &str) -> bool {
+    let file = name.trim_end_matches('/').rsplit('/').next().unwrap_or_default().to_ascii_lowercase();
+    name.starts_with("__MACOSX/")
+        || name.contains("/__MACOSX/")
+        || file.starts_with("._")
+        || ["thumbs.db", ".ds_store", "desktop.ini"].contains(&file.as_str())
+        || ["url", "lnk", "webloc", "nfo", "sfv"].contains(&lower_ext(Path::new(&file)).as_str())
+}
+
+/// The comic's pages in reading order: natural order (`2.jpg` before `10.jpg`).
+pub(crate) fn sorted_pages<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut pages: Vec<String> = names.into_iter().filter(|n| is_page_entry(n)).map(str::to_owned).collect();
+    pages.sort_by(|a, b| natural_cmp(a, b));
+    pages
+}
+
+/// Whether `bytes` start like an image file in one of the formats pages use.
+fn looks_like_image(bytes: &[u8]) -> bool {
+    let starts = |magic: &[u8]| bytes.starts_with(magic);
+    starts(b"\xFF\xD8\xFF")
+        || starts(b"\x89PNG")
+        || starts(b"GIF8")
+        || starts(b"BM")
+        || starts(b"II*\0")
+        || starts(b"MM\0*")
+        || starts(b"\xFF\x0A")
+        || starts(b"\0\0\0\x0CJXL ")
+        || (starts(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"))
+        // AVIF, and HEIF in general: an ISO media file.
+        || bytes.get(4..8) == Some(b"ftyp")
+}
+
 /// Whether AVIF compression would re-encode this image.
 pub fn is_recompressible(path: impl AsRef<Path>) -> bool {
     RECOMPRESSIBLE_EXTENSIONS.contains(&lower_ext(path.as_ref()).as_str())
@@ -82,7 +123,7 @@ struct Pages {
 impl Pages {
     fn count<'a>(names: impl IntoIterator<Item = &'a str>) -> Self {
         let mut pages = Self::default();
-        for name in names.into_iter().filter(|n| is_image_entry(n)) {
+        for name in names.into_iter().filter(|n| is_page_entry(n)) {
             pages.total += 1;
             pages.recompressible += u32::from(is_recompressible(name));
         }
@@ -90,16 +131,13 @@ impl Pages {
     }
 }
 
-/// The cover page: the first image in natural order (`2.jpg` before `10.jpg`),
-/// ignoring macOS resource-fork junk.
+/// The cover page: the first page in natural order.
 fn cover_entry<'a>(names: impl Iterator<Item = &'a str>) -> Option<&'a str> {
-    names
-        .filter(|name| is_image_entry(name) && !name.starts_with("__MACOSX"))
-        .min_by(|a, b| natural_cmp(a, b))
+    names.filter(|name| is_page_entry(name)).min_by(|a, b| natural_cmp(a, b))
 }
 
 /// True when an archive entry is the ComicInfo.xml metadata file.
-fn is_comicinfo_entry(name: &str) -> bool {
+pub(crate) fn is_comicinfo_entry(name: &str) -> bool {
     name.eq_ignore_ascii_case(comicinfo::FILE_NAME)
 }
 
@@ -159,7 +197,15 @@ pub fn extract_all(path: &Path, dest: &Path) -> Result<()> {
     }
 }
 
-pub use cbz::pack_directory;
+pub use cbz::{Reader as CbzReader, pack_directory};
+
+/// The names of a CBZ's pages, in reading order.
+pub fn page_names(path: &Path) -> Result<Vec<String>> {
+    match Format::detect(path)? {
+        Format::Cbz => cbz::page_names(path),
+        Format::Cbr => bail!("CBR archives are read-only; convert to CBZ first"),
+    }
+}
 
 /// Format, image counts and raw ComicInfo.xml.
 fn read_raw(path: &Path) -> Result<(Format, Pages, Option<String>)> {

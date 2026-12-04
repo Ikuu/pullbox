@@ -161,6 +161,19 @@ fn apply(ctx: &egui::Context) {
     ctx.set_style_of(theme, style(&palette, theme, ui_font.pixels(), mono_font.pixels()));
 }
 
+/// The app's sizes and spacing with the default scheme and font size, for
+/// tests that lay out real UI. The fonts stay egui's own.
+#[cfg(test)]
+pub fn apply_for_test(ctx: &egui::Context) {
+    let font = FontSpec { family: "sans-serif".into(), points: DEFAULT_POINTS };
+    let mut fonts = egui::FontDefinitions::default();
+    let proportional = fonts.families[&FontFamily::Proportional].clone();
+    fonts.families.insert(bold(), proportional);
+    ctx.set_fonts(fonts);
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.set_style_of(egui::Theme::Dark, style(&Palette::BREEZE_DARK, egui::Theme::Dark, font.pixels(), font.pixels()));
+}
+
 fn style(p: &Palette, theme: egui::Theme, body: f32, mono: f32) -> egui::Style {
     let mut style = theme.default_style();
 

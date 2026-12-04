@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use super::Selection;
+use crate::archive::Format;
 use crate::icons;
 use crate::library::{ComicRecord, Root, kind_of};
 
@@ -13,6 +14,8 @@ pub enum ComicAction {
     EditInfo(Vec<PathBuf>),
     ConvertToCbz(Vec<PathBuf>),
     CompressAvif(Vec<PathBuf>),
+    /// Remove, reorder or choose the cover among a comic's pages.
+    EditPages(PathBuf),
     /// Look up on ComicVine, or AniList for manga.
     LookUp(Vec<PathBuf>),
     /// Show the comic in its folder, e.g. from Recently Added or a search.
@@ -90,6 +93,14 @@ impl ComicView<'_> {
         let source = kind_of(self.roots, &comic.path).lookup_source();
         if ui.add(icons::button("globe", "", &format!("Look Up on {source}…"))).clicked() {
             return Some(ComicAction::LookUp(self.selected()));
+        }
+        let one = count == 1;
+        let cbz = comic.format == Format::Cbz;
+        let pages = ui
+            .add_enabled(one && cbz, icons::button("document-multiple", "", "Edit Pages…"))
+            .on_disabled_hover_text(if one { "CBR files are read-only — convert them to CBZ first" } else { "Select one comic" });
+        if pages.clicked() {
+            return Some(ComicAction::EditPages(comic.path.clone()));
         }
         ui.separator();
         if ui.add(icons::button("convert", "", "Convert to CBZ")).clicked() {

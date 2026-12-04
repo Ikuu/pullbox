@@ -16,6 +16,8 @@ pub enum JobKind {
     SaveInfo,
     ConvertToCbz,
     CompressAvif,
+    EditPages,
+    FixArchives,
 }
 
 impl JobKind {
@@ -24,6 +26,8 @@ impl JobKind {
             JobKind::SaveInfo => "Saving metadata",
             JobKind::ConvertToCbz => "Converting to CBZ",
             JobKind::CompressAvif => "Compressing to AVIF",
+            JobKind::EditPages => "Saving pages",
+            JobKind::FixArchives => "Fixing archives",
         }
     }
 }

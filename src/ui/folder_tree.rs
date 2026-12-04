@@ -37,6 +37,8 @@ pub enum TreeAction {
     CheckSeries(Option<PathBuf>),
     /// Show sizes, savings and tagging for a folder, or the whole library.
     Stats(Option<PathBuf>),
+    /// Look for damaged archives, bad pages and junk in a folder, or the whole library.
+    CheckArchives(Option<PathBuf>),
     /// Organise the manga in a folder into story arcs.
     StoryArcs(PathBuf),
     RemoveRoot(PathBuf),
@@ -120,6 +122,10 @@ impl FolderTree {
                 }
                 if ui.add(icons::button("view-statistics", "", "Check Series…")).clicked() {
                     action = Some(TreeAction::CheckSeries(None));
+                    ui.close();
+                }
+                if ui.add(icons::button("checkmark", "", "Check Archives…")).clicked() {
+                    action = Some(TreeAction::CheckArchives(None));
                     ui.close();
                 }
                 if ui.add(icons::button("office-chart-bar", "", "Library Stats…")).clicked() {
@@ -247,6 +253,10 @@ fn show_node(
             }
             if ui.add(icons::button("view-statistics", "", "Check Series…")).clicked() {
                 *action = Some(TreeAction::CheckSeries(Some(node.path.clone())));
+                ui.close();
+            }
+            if ui.add(icons::button("checkmark", "", "Check Archives…")).clicked() {
+                *action = Some(TreeAction::CheckArchives(Some(node.path.clone())));
                 ui.close();
             }
             if ui.add(icons::button("office-chart-bar", "", "Stats…")).clicked() {

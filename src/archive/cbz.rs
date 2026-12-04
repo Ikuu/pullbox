@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
-use super::{Pages, cover_entry, is_comicinfo_entry};
+use super::{Pages, cover_entry, is_comicinfo_entry, sorted_pages};
 use crate::comicinfo;
 
 /// Returns the image counts and the raw ComicInfo.xml, if any.
@@ -39,6 +39,28 @@ pub fn read_cover(path: &Path) -> Result<Option<Vec<u8>>> {
     let mut bytes = Vec::new();
     archive.by_name(&name)?.read_to_end(&mut bytes)?;
     Ok(Some(bytes))
+}
+
+pub fn page_names(path: &Path) -> Result<Vec<String>> {
+    let archive = ZipArchive::new(BufReader::new(File::open(path)?)).context("not a valid zip archive")?;
+    Ok(sorted_pages(archive.file_names()))
+}
+
+/// Opens a CBZ and reads entries from it one at a time.
+pub struct Reader(ZipArchive<BufReader<File>>);
+
+impl Reader {
+    pub fn open(path: &Path) -> Result<Self> {
+        let file = File::open(path)?;
+        Ok(Self(ZipArchive::new(BufReader::new(file)).context("not a valid zip archive")?))
+    }
+
+    pub fn read(&mut self, name: &str) -> Result<Vec<u8>> {
+        let mut entry = self.0.by_name(name)?;
+        let mut bytes = Vec::with_capacity(usize::try_from(entry.size()).unwrap_or(0));
+        entry.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
 }
 
 /// Extracts the whole archive into `dest`. Entries with unsafe paths

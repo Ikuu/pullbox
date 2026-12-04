@@ -75,6 +75,50 @@ impl ComicInfo {
         }
     }
 
+    /// Keeps the metadata in step with pages that were reordered or removed:
+    /// page `i` is now what was page `kept[i]`. `<Pages>` entries move with
+    /// their pages, and those of removed pages go. If another page is now
+    /// first, it becomes the front cover. A PageCount is corrected.
+    pub fn remap_pages(&mut self, kept: &[usize]) {
+        if self.get("PageCount").is_some() {
+            self.set("PageCount", &kept.len().to_string());
+        }
+        let Some(slot) = self.elements.iter_mut().find(|(name, _)| name == "Pages") else { return };
+        let Value::Raw(raw) = &slot.1 else { return };
+        let Ok(doc) = roxmltree::Document::parse(raw) else { return };
+
+        // Attributes other than Image, by each page's new position.
+        let mut pages: Vec<Option<Vec<(String, String)>>> = vec![None; kept.len()];
+        for page in doc.root_element().children().filter(|n| n.has_tag_name("Page")) {
+            let Some(old) = page.attribute("Image").and_then(|i| i.parse::<usize>().ok()) else { continue };
+            if let Some(new) = kept.iter().position(|&k| k == old) {
+                let attributes = page.attributes().filter(|a| a.name() != "Image");
+                pages[new] = Some(attributes.map(|a| (a.name().to_owned(), a.value().to_owned())).collect());
+            }
+        }
+
+        if kept.first().is_some_and(|&first| first != 0) {
+            for attributes in pages.iter_mut().flatten() {
+                attributes.retain(|(k, v)| !(k == "Type" && v == "FrontCover"));
+            }
+            let first = pages[0].get_or_insert_with(Vec::new);
+            first.retain(|(k, _)| k != "Type");
+            first.insert(0, ("Type".to_owned(), "FrontCover".to_owned()));
+        }
+
+        let mut xml = String::from("<Pages>\n");
+        for (i, attributes) in pages.iter().enumerate() {
+            let Some(attributes) = attributes else { continue };
+            let _ = write!(xml, "    <Page Image=\"{i}\"");
+            for (name, value) in attributes {
+                let _ = write!(xml, " {name}=\"{}\"", escape(value).replace('"', "&quot;"));
+            }
+            xml.push_str(" />\n");
+        }
+        xml.push_str("  </Pages>");
+        slot.1 = Value::Raw(xml);
+    }
+
     /// Serialises to XML: known fields in ComicRack's order, then unknown
     /// simple elements, then complex elements such as `<Pages>`.
     pub fn to_xml(&self) -> String {
@@ -146,6 +190,36 @@ mod tests {
         assert_eq!(info.get_i32("Year"), Some(2013));
         assert_eq!(info.get("Summary"), None);
         assert_eq!(info.get("Pages"), None);
+    }
+
+    #[test]
+    fn remapping_pages_moves_their_entries_and_the_cover() {
+        let mut info = ComicInfo::parse(
+            r#"<ComicInfo><PageCount>4</PageCount><Pages>
+                <Page Image="0" Type="FrontCover" ImageSize="10" />
+                <Page Image="1" Type="Advertisement" />
+                <Page Image="2" DoublePage="True" Key="a&amp;b" />
+                <Page Image="3" Type="Story" />
+            </Pages></ComicInfo>"#,
+        )
+        .unwrap();
+        // Page 2 made the cover, page 1 removed.
+        info.remap_pages(&[2, 0, 3]);
+        assert_eq!(info.get("PageCount"), Some("3"));
+        let xml = info.to_xml();
+        assert!(xml.contains(r#"<Page Image="0" Type="FrontCover" DoublePage="True" Key="a&amp;b" />"#), "{xml}");
+        assert!(xml.contains(r#"<Page Image="1" ImageSize="10" />"#), "{xml}");
+        assert!(xml.contains(r#"<Page Image="2" Type="Story" />"#), "{xml}");
+        assert!(!xml.contains("Advertisement"), "{xml}");
+        assert!(ComicInfo::parse(&xml).is_ok());
+    }
+
+    #[test]
+    fn remapping_without_a_page_list_only_fixes_the_count() {
+        let mut info = ComicInfo::parse("<ComicInfo><Series>X</Series></ComicInfo>").unwrap();
+        info.remap_pages(&[1, 0]);
+        assert_eq!(info.get("PageCount"), None, "not added where there wasn't one");
+        assert!(!info.to_xml().contains("Pages"));
     }
 
     #[test]
