@@ -46,7 +46,8 @@ impl CompressDialog {
                 RichText::new(
                     "JPEG, PNG, BMP and TIFF pages are re-encoded with avifenc; GIF and WebP \
                      are kept. Pages that wouldn't get smaller are left as they are. \
-                     Originals are moved to the Trash.",
+                     Lossless saves black-and-white pages, such as most manga, as greyscale, \
+                     about half the size. Originals are moved to the Trash.",
                 )
                 .small()
                 .weak(),

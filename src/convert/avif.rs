@@ -2,11 +2,14 @@
 //! Ported from cbz-compress-avif-rs.
 
 use std::fs;
+use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use anyhow::{Context, Result};
+use image::{DynamicImage, GrayImage, ImageFormat, ImageReader};
 use rayon::prelude::*;
+use tempfile::NamedTempFile;
 use walkdir::WalkDir;
 
 use crate::archive;
@@ -65,7 +68,13 @@ fn encode_replacing(src: &Path, options: CompressOptions) -> Result<bool> {
         return Ok(false);
     }
 
-    if !run_avifenc(src, &dst, options) {
+    // Grey pages, such as most manga, as a single grey plane rather than
+    // three identical colour ones: about half the size when lossless. Lossy
+    // encodes gain almost nothing from it, so they skip the extra decode.
+    let grey = if options.lossless { grey_copy(src) } else { None };
+    let input = grey.as_ref().map_or(src, NamedTempFile::path);
+
+    if !run_avifenc(input, &dst, options) {
         let _ = fs::remove_file(&dst);
         return Ok(false);
     }
@@ -80,6 +89,29 @@ fn encode_replacing(src: &Path, options: CompressOptions) -> Result<bool> {
     Ok(true)
 }
 
+/// A one-channel PNG copy of `src` if every pixel in it is an opaque grey,
+/// which avifenc then encodes as YUV400. Pages already stored as grey are
+/// left to avifenc, which picks YUV400 for them itself.
+fn grey_copy(src: &Path) -> Option<NamedTempFile> {
+    let image = ImageReader::open(src).ok()?.with_guessed_format().ok()?.decode().ok()?;
+    let (width, height) = (image.width(), image.height());
+    let luma: Vec<u8> = match &image {
+        DynamicImage::ImageRgb8(rgb) => {
+            rgb.pixels().all(|p| p[0] == p[1] && p[1] == p[2]).then(|| rgb.pixels().map(|p| p[0]).collect())?
+        }
+        DynamicImage::ImageRgba8(rgba) => rgba
+            .pixels()
+            .all(|p| p[0] == p[1] && p[1] == p[2] && p[3] == u8::MAX)
+            .then(|| rgba.pixels().map(|p| p[0]).collect())?,
+        // Already grey, or 16-bit, where checking 8 bits would lose detail.
+        _ => return None,
+    };
+    let grey = GrayImage::from_raw(width, height, luma)?;
+    let file = tempfile::Builder::new().prefix("pullbox-grey-").suffix(".png").tempfile().ok()?;
+    grey.write_to(&mut BufWriter::new(file.as_file()), ImageFormat::Png).ok()?;
+    Some(file)
+}
+
 fn run_avifenc(src: &Path, dst: &Path, options: CompressOptions) -> bool {
     let mut cmd = tool("avifenc");
     cmd.args(["-j", "1"]);
@@ -90,4 +122,63 @@ fn run_avifenc(src: &Path, dst: &Path, options: CompressOptions) -> bool {
     }
     cmd.arg(src).arg(dst).stdout(Stdio::null()).stderr(Stdio::null());
     cmd.status().is_ok_and(|s| s.success())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{Rgb, RgbImage, Rgba, RgbaImage};
+
+    /// A page with detail in it, coloured by `colour` from its grey level.
+    fn page(colour: impl Fn(u8) -> Rgb<u8>) -> RgbImage {
+        RgbImage::from_fn(300, 400, |x, y| colour(((x * 7 + y * 13) % 251 + (x * y) % 5) as u8))
+    }
+
+    fn save(image: &RgbImage, dir: &Path) -> PathBuf {
+        let path = dir.join("001.png");
+        image.save(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn grey_pages_get_a_grey_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = save(&page(|v| Rgb([v, v, v])), dir.path());
+        let copy = grey_copy(&src).expect("a grey page");
+        let grey = image::open(copy.path()).unwrap();
+        assert!(matches!(grey, DynamicImage::ImageLuma8(_)));
+        assert_eq!(grey.to_rgb8(), image::open(&src).unwrap().to_rgb8());
+    }
+
+    #[test]
+    fn colour_and_transparent_pages_do_not() {
+        let dir = tempfile::tempdir().unwrap();
+        // One channel off by one is still colour.
+        let src = save(&page(|v| Rgb([v, v, v.saturating_add(1)])), dir.path());
+        assert!(grey_copy(&src).is_none());
+
+        let mut rgba = RgbaImage::from_pixel(10, 10, Rgba([90, 90, 90, 255]));
+        rgba.put_pixel(3, 3, Rgba([90, 90, 90, 0]));
+        let path = dir.path().join("002.png");
+        rgba.save(&path).unwrap();
+        assert!(grey_copy(&path).is_none());
+    }
+
+    #[test]
+    #[ignore = "needs avifenc; run with --ignored"]
+    fn lossless_grey_pages_are_exact_and_smaller() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = page(|v| Rgb([v, v, v]));
+        let src = save(&original, dir.path());
+        let lossless = CompressOptions { lossless: true, ..CompressOptions::default() };
+
+        let rgb = dir.path().join("rgb.avif");
+        assert!(run_avifenc(&src, &rgb, lossless));
+        assert!(encode_replacing(&src, lossless).unwrap(), "should replace the PNG");
+        let grey = dir.path().join("001.avif");
+
+        assert_eq!(image::open(&grey).unwrap().to_rgb8(), original, "lossless means lossless");
+        let (grey_size, rgb_size) = (fs::metadata(&grey).unwrap().len(), fs::metadata(&rgb).unwrap().len());
+        assert!(grey_size < rgb_size * 3 / 4, "{grey_size} should be well under {rgb_size}");
+    }
 }
