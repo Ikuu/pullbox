@@ -22,6 +22,9 @@ pub struct Target {
     /// Tagged comics in the series, newest first: their ComicVine IDs say
     /// which ComicVine series it is.
     pub comics: Vec<PathBuf>,
+    /// The newest cover year in the series, to pick the current run when
+    /// several ComicVine series share its name.
+    pub newest_year: Option<i32>,
 }
 
 pub enum CheckEvent {
@@ -119,7 +122,8 @@ fn run(
 }
 
 /// Which ComicVine series a followed series is: the one a tagged comic in
-/// it was matched to, or else the only one with its name (and start year).
+/// it was matched to, or else the newest with its name that started by the
+/// newest comic in the library.
 fn find_volume(client: &mut Client, target: &Target, ignored: &[String]) -> Result<(u64, String)> {
     for path in target.comics.iter().take(3) {
         let Ok(info) = archive::read_comic_info(path) else { continue };
@@ -135,11 +139,15 @@ fn find_volume(client: &mut Client, target: &Target, ignored: &[String]) -> Resu
     let candidates: Vec<_> = found
         .iter()
         .filter(|v| normalize_name(&v.name) == name && !v.publisher_ignored(ignored))
-        .filter(|v| key.start_year().is_none_or(|year| v.start_year() == Some(year)))
+        .filter(|v| target.newest_year.is_none_or(|year| v.start_year().is_some_and(|start| start <= year)))
         .collect();
     match candidates.as_slice() {
         [only] => Ok((only.id, only.name.clone())),
         [] => bail!("not found on ComicVine. Look up one of its comics there first"),
+        many if target.newest_year.is_some() => {
+            let newest = many.iter().max_by_key(|v| v.start_year()).expect("not empty");
+            Ok((newest.id, newest.name.clone()))
+        }
         many => bail!("{} ComicVine series have this name. Look up one of its comics there first", many.len()),
     }
 }

@@ -6,31 +6,25 @@ use std::collections::{HashMap, HashSet};
 use super::{ComicRecord, LibraryKind, Root, kind_of};
 use crate::comicvine::{ListedIssue, normalize_number};
 
-/// A series in the library: its name and volume, as tagged.
+/// A series in the library, by its name as tagged.
+///
+/// The Volume tag isn't part of it: some tag it with the series' start
+/// year, others with the collected edition an issue belongs to, which would
+/// split one run into several. Different runs sharing a name are told apart
+/// by cover date instead (see [`Owned`]).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SeriesKey {
     pub series: String,
-    pub volume: Option<i32>,
 }
 
 impl SeriesKey {
     pub fn of(comic: &ComicRecord) -> Option<Self> {
         let series = comic.meta.series.trim();
-        (!series.is_empty()).then(|| Self { series: series.to_owned(), volume: comic.meta.volume })
+        (!series.is_empty()).then(|| Self { series: series.to_owned() })
     }
 
-    /// "Batgirl (2024)" for a start year, "Batgirl Vol. 5" for a volume number.
     pub fn label(&self) -> String {
-        match self.volume {
-            Some(year) if year >= 1900 => format!("{} ({year})", self.series),
-            Some(volume) => format!("{} Vol. {volume}", self.series),
-            None => self.series.clone(),
-        }
-    }
-
-    /// A start year, if that's what the volume is.
-    pub fn start_year(&self) -> Option<i32> {
-        self.volume.filter(|&v| v >= 1900)
+        self.series.clone()
     }
 }
 
@@ -85,17 +79,46 @@ pub fn months_before((year, month): (i32, i32), months: i32) -> (i32, i32) {
     (index.div_euclid(12), index.rem_euclid(12) + 1)
 }
 
-/// The issue numbers of each series in the library, normalised.
-pub fn owned_issues(comics: &[ComicRecord]) -> HashMap<SeriesKey, HashSet<String>> {
-    let mut owned: HashMap<SeriesKey, HashSet<String>> = HashMap::new();
+/// The issues of a series in the library: the cover dates, as (year,
+/// month), of the comics with each normalised number. A name can cover
+/// several runs, each with its own #1.
+pub type Owned = HashMap<String, Vec<Option<(i32, i32)>>>;
+
+/// Cover dates further apart than this are different issues with the same
+/// number. Some taggers use the date an issue went on sale, a month or two
+/// before its cover date.
+const SAME_ISSUE_MONTHS: i32 = 4;
+
+/// The issues of each series in the library.
+pub fn owned_issues(comics: &[ComicRecord]) -> HashMap<SeriesKey, Owned> {
+    let mut owned: HashMap<SeriesKey, Owned> = HashMap::new();
     for comic in comics {
         if let Some(key) = SeriesKey::of(comic)
             && !comic.meta.number.trim().is_empty()
         {
-            owned.entry(key).or_default().insert(normalize_number(&comic.meta.number));
+            let date = comic.meta.year.map(|year| (year, comic.meta.month.unwrap_or(1)));
+            owned.entry(key).or_default().entry(normalize_number(&comic.meta.number)).or_default().push(date);
         }
     }
     owned
+}
+
+/// Whether the library has this issue: one with its number and, where both
+/// dates are known, a cover date within a few months of it.
+fn is_owned(issue: &ListedIssue, owned: &Owned) -> bool {
+    let cover = issue.cover_date.as_deref().and_then(year_month);
+    owned.get(&normalize_number(&issue.issue_number)).is_some_and(|dates| {
+        dates.iter().any(|date| match (date, cover) {
+            (Some((y1, m1)), Some((y2, m2))) => ((y1 * 12 + m1) - (y2 * 12 + m2)).abs() <= SAME_ISSUE_MONTHS,
+            _ => true,
+        })
+    })
+}
+
+/// (year, month) of a `YYYY-MM-DD` date.
+fn year_month(date: &str) -> Option<(i32, i32)> {
+    let mut parts = date.split('-');
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
 }
 
 /// What a followed series has on ComicVine that the library doesn't.
@@ -119,8 +142,8 @@ impl SeriesStatus<'_> {
 
 /// Sorts a series' issues into new, upcoming and missing. `today` is
 /// `YYYY-MM-DD`, like ComicVine's dates, so they compare as text.
-pub fn status<'a>(issues: &'a [ListedIssue], owned: &HashSet<String>, today: &str) -> SeriesStatus<'a> {
-    let is_owned = |issue: &ListedIssue| owned.contains(&normalize_number(&issue.issue_number));
+pub fn status<'a>(issues: &'a [ListedIssue], owned: &Owned, today: &str) -> SeriesStatus<'a> {
+    let is_owned = |issue: &ListedIssue| is_owned(issue, owned);
     let owned_dates = || issues.iter().filter(|i| is_owned(i)).filter_map(|i| i.cover_date.as_deref());
     let (oldest_owned, newest_owned) = (owned_dates().min(), owned_dates().max());
 
@@ -177,10 +200,10 @@ impl Report {
 pub fn report(
     follows: &[Follow],
     issues: &HashMap<u64, Vec<ListedIssue>>,
-    owned: &HashMap<SeriesKey, HashSet<String>>,
+    owned: &HashMap<SeriesKey, Owned>,
     today: &str,
 ) -> Report {
-    let none = HashSet::new();
+    let none = Owned::new();
     let mut report = Report::default();
     for follow in follows {
         let Some(listed) = follow.cv_volume.filter(|_| follow.checked.is_some()).and_then(|v| issues.get(&v)) else {
@@ -275,18 +298,20 @@ mod tests {
             Root { path: PathBuf::from("/c"), kind: LibraryKind::Comic },
             Root { path: PathBuf::from("/m"), kind: LibraryKind::Manga },
         ];
+        // One run, whose Volume says which collected edition an issue is in.
         let comics = [
-            comic("/c/a1.cbz", "Batgirl", Some(2024), "1", (2025, 1)),
-            comic("/c/a2.cbz", "Batgirl", Some(2024), "12", (2026, 11)),
+            comic("/c/a1.cbz", "Batgirl", Some(1), "1", (2025, 1)),
+            comic("/c/a2.cbz", "Batgirl", Some(2), "12", (2026, 11)),
+            comic("/c/a3.cbz", "Batgirl", Some(2024), "13", (2026, 10)),
             comic("/c/b.cbz", "Watchmen", Some(1986), "1", (1986, 9)),
             comic("/c/c.cbz", "Robin", None, "3", (2026, 8)),
             comic("/m/d.cbz", "Kingdom", None, "800", (2026, 11)),
         ];
-        let robin = SeriesKey { series: "Robin".into(), volume: None };
+        let robin = SeriesKey { series: "Robin".into() };
         let found = suggestions(&comics, &roots, &HashSet::from([robin]), (2026, 6));
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].key.label(), "Batgirl (2024)");
-        assert_eq!((found[0].comics, found[0].latest), (2, (2026, 11)));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].key.label(), "Batgirl");
+        assert_eq!((found[0].comics, found[0].latest), (3, (2026, 11)));
     }
 
     #[test]
@@ -309,7 +334,7 @@ mod tests {
             issue(27, "27", Some("2027-03-01"), None),
         ];
         // Reading from #21: #20 is from before then, not a gap.
-        let owned = HashSet::from(["23".to_owned(), "21".to_owned()]);
+        let owned = owned(&[("23", Some((2026, 11))), ("21", None)]);
         let s = status(&issues, &owned, "2026-11-20");
         let numbers = |list: &[&ListedIssue]| list.iter().map(|i| i.issue_number.clone()).collect::<Vec<_>>();
         assert_eq!(numbers(&s.new), ["24", "25"]);
@@ -317,16 +342,35 @@ mod tests {
         assert_eq!(numbers(&s.missing), ["22"]);
     }
 
+    fn owned(issues: &[(&str, Option<(i32, i32)>)]) -> Owned {
+        let mut owned = Owned::new();
+        for (number, date) in issues {
+            owned.entry(normalize_number(number)).or_default().push(*date);
+        }
+        owned
+    }
+
+    #[test]
+    fn an_older_run_with_the_same_name_doesnt_count() {
+        // A 2016 run's #3 isn't the new run's #3; a date a month or two off is.
+        let issues = [issue(3, "3", Some("2026-03-01"), Some("2026-01-07")), issue(4, "4", Some("2026-04-01"), Some("2026-02-04"))];
+        let owned = owned(&[("3", Some((2016, 9))), ("4", Some((2026, 2)))]);
+        assert!(!is_owned(&issues[0], &owned), "the 2016 #3");
+        assert!(is_owned(&issues[1], &owned), "dated by when it went on sale");
+        // Without a date to go on, the number is enough.
+        assert!(is_owned(&issues[0], &self::owned(&[("3", None)])));
+    }
+
     #[test]
     fn owning_the_newest_issue_leaves_nothing_new() {
         let issues = [issue(2, "2", Some("2026-10-01"), Some("2026-08-05")), issue(1, "001", Some("2026-09-01"), None)];
-        let owned = HashSet::from(["1".to_owned(), "2".to_owned()]);
+        let owned = owned(&[("1", Some((2026, 9))), ("2", Some((2026, 10)))]);
         assert!(status(&issues, &owned, "2026-11-20").is_empty());
     }
 
     #[test]
     fn reports_across_followed_series() {
-        let key = |name: &str| SeriesKey { series: name.into(), volume: None };
+        let key = |name: &str| SeriesKey { series: name.into() };
         let follow = |name: &str, cv: Option<u64>, checked: Option<i64>| Follow {
             key: key(name),
             cv_volume: cv,
@@ -344,7 +388,7 @@ mod tests {
             (2, vec![issue(21, "5", Some("2027-01-01"), Some("2026-11-10")), issue(22, "6", Some("2027-02-01"), Some("2026-12-24"))]),
             (3, vec![issue(31, "1", Some("2026-01-01"), None)]),
         ]);
-        let owned = HashMap::from([(key("A"), HashSet::from(["1".to_owned()])), (key("C"), HashSet::from(["1".to_owned()]))]);
+        let owned = HashMap::from([(key("A"), owned(&[("1", None)])), (key("C"), owned(&[("1", None)]))]);
         let r = report(&follows, &issues, &owned, "2026-11-20");
         let names: Vec<&str> = r.series.iter().map(|s| s.key.series.as_str()).collect();
         assert_eq!(names, ["B", "A"], "the newest release first");

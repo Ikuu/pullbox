@@ -16,7 +16,7 @@ use crate::comicvine::ListedIssue;
 const COMIC_DATA_TABLES: [&str; 2] = ["collects", "original_sizes"];
 
 /// Bump when the schema changes and add a step to `migrate`.
-const SCHEMA_VERSION: i32 = 8;
+const SCHEMA_VERSION: i32 = 9;
 
 pub struct Database {
     conn: Connection,
@@ -146,6 +146,14 @@ impl Database {
                  CREATE INDEX IF NOT EXISTS pull_issues_volume ON pull_issues (cv_volume);",
             )?;
         }
+        if version < 9 {
+            // Series are now followed by name alone: merge any followed
+            // once per volume, keeping one row for each name.
+            self.conn.execute_batch(
+                "UPDATE OR IGNORE follows SET volume = '';
+                 DELETE FROM follows WHERE volume <> '';",
+            )?;
+        }
         // Never lower the version: a newer build may have upgraded the database.
         if version < SCHEMA_VERSION {
             self.conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -234,14 +242,14 @@ impl Database {
     // ----- pull list -----
 
     pub fn follows(&self) -> Result<Vec<Follow>> {
-        let mut stmt = self.conn.prepare("SELECT series, volume, cv_volume, cv_name, checked FROM follows ORDER BY series, volume")?;
+        let mut stmt = self.conn.prepare("SELECT series, cv_volume, cv_name, checked FROM follows ORDER BY series")?;
         let follows = stmt
             .query_map([], |r| {
                 Ok(Follow {
-                    key: SeriesKey { series: r.get(0)?, volume: r.get::<_, String>(1)?.parse().ok() },
-                    cv_volume: r.get::<_, Option<i64>>(2)?.map(|id| id as u64),
-                    cv_name: r.get(3)?,
-                    checked: r.get(4)?,
+                    key: SeriesKey { series: r.get(0)? },
+                    cv_volume: r.get::<_, Option<i64>>(1)?.map(|id| id as u64),
+                    cv_name: r.get(2)?,
+                    checked: r.get(3)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -250,15 +258,15 @@ impl Database {
 
     pub fn follow(&self, key: &SeriesKey) -> Result<()> {
         self.conn.execute(
-            "INSERT OR IGNORE INTO follows (series, volume) VALUES (?1, ?2)",
-            params![key.series, volume_text(key)],
+            "INSERT OR IGNORE INTO follows (series, volume) VALUES (?1, '')",
+            params![key.series],
         )?;
         Ok(())
     }
 
     pub fn unfollow(&self, key: &SeriesKey) -> Result<()> {
         self.conn
-            .execute("DELETE FROM follows WHERE series = ?1 AND volume = ?2", params![key.series, volume_text(key)])?;
+            .execute("DELETE FROM follows WHERE series = ?1", params![key.series])?;
         // Issues of series no longer followed aren't needed.
         self.conn
             .execute("DELETE FROM pull_issues WHERE cv_volume NOT IN (SELECT cv_volume FROM follows WHERE cv_volume IS NOT NULL)", [])?;
@@ -268,8 +276,8 @@ impl Database {
     /// Records which ComicVine series a followed series is.
     pub fn set_follow_volume(&self, key: &SeriesKey, cv_volume: u64, cv_name: &str) -> Result<()> {
         self.conn.execute(
-            "UPDATE follows SET cv_volume = ?3, cv_name = ?4 WHERE series = ?1 AND volume = ?2",
-            params![key.series, volume_text(key), cv_volume as i64, cv_name],
+            "UPDATE follows SET cv_volume = ?2, cv_name = ?3 WHERE series = ?1",
+            params![key.series, cv_volume as i64, cv_name],
         )?;
         Ok(())
     }
@@ -468,10 +476,6 @@ fn record_from_row(r: &Row) -> rusqlite::Result<ComicRecord> {
 }
 
 /// Paths are stored as UTF-8 text; non-UTF-8 paths are rejected.
-fn volume_text(key: &SeriesKey) -> String {
-    key.volume.map(|v| v.to_string()).unwrap_or_default()
-}
-
 fn path_str(path: &Path) -> Result<&str> {
     path.to_str()
         .with_context(|| format!("path is not valid UTF-8: {}", path.display()))
@@ -499,11 +503,30 @@ mod tests {
     }
 
     #[test]
+    fn merges_series_followed_once_per_volume() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.db");
+        let db = Database::open(&path).unwrap();
+        db.conn
+            .execute_batch(
+                "INSERT INTO follows (series, volume, cv_volume) VALUES
+                     ('Absolute Batman', '3', NULL), ('Absolute Batman', '4', 42), ('Robin', '', NULL);",
+            )
+            .unwrap();
+        db.conn.pragma_update(None, "user_version", 8).unwrap();
+        drop(db);
+
+        let follows = Database::open(&path).unwrap().follows().unwrap();
+        let names: Vec<&str> = follows.iter().map(|f| f.key.series.as_str()).collect();
+        assert_eq!(names, ["Absolute Batman", "Robin"]);
+    }
+
+    #[test]
     fn follows_series_and_stores_their_issues() {
         let dir = tempfile::tempdir().unwrap();
         let mut db = Database::open(&dir.path().join("library.db")).unwrap();
-        let batgirl = SeriesKey { series: "Batgirl".into(), volume: Some(2024) };
-        let robin = SeriesKey { series: "Robin".into(), volume: None };
+        let batgirl = SeriesKey { series: "Batgirl".into() };
+        let robin = SeriesKey { series: "Robin".into() };
         db.follow(&batgirl).unwrap();
         db.follow(&robin).unwrap();
         db.follow(&robin).unwrap();
@@ -523,7 +546,7 @@ mod tests {
         assert_eq!(follows.len(), 2);
         assert_eq!(follows[0].key, batgirl);
         assert_eq!((follows[0].cv_volume, follows[0].checked), (Some(160861), Some(1000)));
-        assert_eq!(follows[1].key, robin, "a series without a volume round-trips");
+        assert_eq!(follows[1].key, robin);
         assert_eq!(db.pull_issues().unwrap()[&160861], [issue]);
 
         db.unfollow(&batgirl).unwrap();

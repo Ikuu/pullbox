@@ -10,7 +10,7 @@ use egui::{RichText, vec2};
 use super::widgets::{loading, search_field, section, window_header};
 use crate::comicvine::ListedIssue;
 use crate::library::pull_check::{self, CheckEvent, CheckHandle, Target};
-use crate::library::pull_list::{self, Follow, Report, SeriesKey, Suggestion};
+use crate::library::pull_list::{self, Follow, Owned, Report, SeriesKey, Suggestion};
 use crate::library::{ComicRecord, Database, Root};
 use crate::theme;
 use crate::util::{format_day, format_month, natural_cmp, now_secs, today};
@@ -41,7 +41,7 @@ pub struct PullListDialog {
     comics: Vec<ComicRecord>,
     /// Every series in comic folders, recent ones first.
     series: Vec<Suggestion>,
-    owned: HashMap<SeriesKey, HashSet<String>>,
+    owned: HashMap<SeriesKey, Owned>,
     follows: Vec<Follow>,
     issues: HashMap<u64, Vec<ListedIssue>>,
     report: Report,
@@ -70,7 +70,7 @@ impl PullListDialog {
         let since = recent_since();
         let split = series.iter().position(|s| s.latest < since).unwrap_or(series.len());
         let by_name = |a: &Suggestion, b: &Suggestion| {
-            natural_cmp(&a.key.series.to_lowercase(), &b.key.series.to_lowercase()).then(a.key.volume.cmp(&b.key.volume))
+            natural_cmp(&a.key.series.to_lowercase(), &b.key.series.to_lowercase())
         };
         series[..split].sort_by(by_name);
         series[split..].sort_by(by_name);
@@ -132,7 +132,11 @@ impl PullListDialog {
             .follows
             .iter()
             .filter(|f| !only_unchecked || f.checked.is_none())
-            .map(|follow| Target { follow: follow.clone(), comics: self.tagged_comics(&follow.key) })
+            .map(|follow| Target {
+                follow: follow.clone(),
+                comics: self.tagged_comics(&follow.key),
+                newest_year: self.comics.iter().filter(|c| SeriesKey::of(c).as_ref() == Some(&follow.key)).filter_map(|c| c.meta.year).max(),
+            })
             .collect();
         if targets.is_empty() {
             return;
