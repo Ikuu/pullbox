@@ -73,9 +73,11 @@ A desktop app for managing, tagging and compressing CBZ/CBR comic libraries.
   check also reads every page to find damage anywhere in a file.
 - **Convert to CBZ**: repack CBR (RAR) comics as CBZ.
 - **AVIF compression**: re-encode pages as AVIF to save space, lossy or
-  lossless. A page is only replaced if the AVIF version is smaller. Lossless
-  stores black-and-white pages, such as most manga, as greyscale, which
-  roughly halves them.
+  lossless. A page is only replaced if the AVIF version is smaller, so
+  lossless usually keeps JPEG pages as they are. Lossless stores
+  black-and-white pages as greyscale, which helps most with pages stored as
+  PNG. AVIF, WebP and GIF pages are never re-encoded, so comics whose pages
+  are all in those formats count as already compressed.
 
 When a comic is converted or compressed, its original file is moved to the
 system trash, not deleted.

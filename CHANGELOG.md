@@ -13,7 +13,7 @@ line breaks in release notes as they are.
 - Check Archives (File menu, or right-click a folder): finds comics that can't be read, empty pages, pages that aren't images, junk files (Thumbs.db, __MACOSX, .nfo, web links) and wrong page counts. Junk and page counts can be fixed from the window, and bad pages opened in the page editor. A full check also reads every page to find damage anywhere in a file
 
 ### Changes
-- Lossless AVIF compression stores black-and-white pages, such as most manga, as greyscale, roughly halving them
+- Lossless AVIF compression stores black-and-white pages as greyscale, under half the size it was. This mostly helps pages stored as PNG: JPEG pages are still smaller as they are
 - macOS resource-fork files (__MACOSX) no longer count as pages, so some comics show a smaller, correct page count after the next scan
 
 ## 0.4.3 – 2026-11-15

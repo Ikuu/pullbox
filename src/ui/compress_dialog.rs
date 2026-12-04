@@ -6,6 +6,10 @@ use egui::RichText;
 
 use crate::convert::CompressOptions;
 
+/// Why a comic is left out of compression.
+pub const ALREADY_COMPRESSED: &str =
+    "Its pages are all AVIF, WebP or GIF, which aren't re-encoded: doing so would only lose quality.";
+
 pub enum CompressOutcome {
     Start { targets: Vec<PathBuf>, options: CompressOptions },
     Cancel,
@@ -32,7 +36,8 @@ impl CompressDialog {
                 ui.label(
                     RichText::new(format!("{} already compressed — skipped", self.already_compressed))
                         .color(ui.visuals().warn_fg_color),
-                );
+                )
+                .on_hover_text(ALREADY_COMPRESSED);
             }
             ui.separator();
 
@@ -46,8 +51,9 @@ impl CompressDialog {
                 RichText::new(
                     "JPEG, PNG, BMP and TIFF pages are re-encoded with avifenc; GIF and WebP \
                      are kept. Pages that wouldn't get smaller are left as they are. \
-                     Lossless saves black-and-white pages, such as most manga, as greyscale, \
-                     about half the size. Originals are moved to the Trash.",
+                     Lossless keeps black-and-white pages as greyscale, which helps most \
+                     with PNG pages; JPEG pages are usually smaller as they are. Originals \
+                     are moved to the Trash.",
                 )
                 .small()
                 .weak(),

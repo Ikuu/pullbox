@@ -13,7 +13,7 @@ use crate::jobs::{self, JobEvent, JobHandle, JobKind, JobReport};
 use crate::library::scanner::{self, ScanEvent, ScanHandle, ScanReport};
 use crate::library::{ComicRecord, Database, LibraryKind, Root, kind_of, pull_list, stats};
 use crate::ui::{
-    AboutDialog, AddFolderDialog, AddFolderOutcome, AniListDialog, AniListTarget, ComicAction, ComicGrid, ComicTable, ComicVineDialog, ComicVineTarget, ComicView, CompressDialog, CompressOutcome,
+    ALREADY_COMPRESSED, AboutDialog, AddFolderDialog, AddFolderOutcome, AniListDialog, AniListTarget, ComicAction, ComicGrid, ComicTable, ComicVineDialog, ComicVineTarget, ComicView, CompressDialog, CompressOutcome,
     DetailsPane, EditorOutcome, ErrorsDialog, FieldValues, FolderTree, HealthDialog, HealthOutcome, InfoEditor, PageEditor,
     PageEditorOutcome, PullListDialog, PullListOutcome, QuitOutcome, Scope, ScrapeOutcome,
     ArcsOutcome, Selection, SeriesCheckDialog, SeriesCheckOutcome, SettingsDialog, SettingsOutcome, StatsDialog,
@@ -565,8 +565,8 @@ impl PullboxApp {
         });
         if targets.is_empty() {
             let message = match already.len() {
-                1 => "Already compressed".to_owned(),
-                n => format!("All {n} comics are already compressed"),
+                1 => format!("Already compressed. {ALREADY_COMPRESSED}"),
+                n => format!("All {n} comics are already compressed. {ALREADY_COMPRESSED}"),
             };
             self.notify(ToastKind::Info, message);
             return;

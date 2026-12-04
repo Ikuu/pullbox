@@ -31,7 +31,7 @@ pub use anilist_dialog::{AniListDialog, Target as AniListTarget};
 pub use comic_actions::{ComicAction, ComicView};
 pub use comic_grid::ComicGrid;
 pub use comic_table::ComicTable;
-pub use compress_dialog::{CompressDialog, CompressOutcome};
+pub use compress_dialog::{ALREADY_COMPRESSED, CompressDialog, CompressOutcome};
 pub use details_pane::DetailsPane;
 pub use errors_dialog::ErrorsDialog;
 pub use folder_tree::{FolderTree, Scope, TreeAction};
