@@ -1,12 +1,13 @@
 //! Left-hand library tree: root folders and the subfolders that contain comics.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use egui::collapsing_header::CollapsingState;
 
 use super::widgets;
 use crate::icons::{self, Tone};
+use crate::library::pull_list::SeriesKey;
 use crate::library::{ComicRecord, LibraryKind, Root};
 use crate::util::natural_cmp;
 
@@ -44,6 +45,8 @@ pub enum TreeAction {
     RemoveRoot(PathBuf),
     /// Open the pull list of followed series.
     PullList,
+    /// Follow a series on the pull list, or stop following it.
+    Follow { series: SeriesKey, follow: bool },
     /// Change what a library folder holds.
     SetKind(PathBuf, LibraryKind),
     OpenInFileManager(PathBuf),
@@ -66,8 +69,15 @@ struct FolderNode {
     comic_count: usize,
     /// What the folder holds, for library folders.
     kind: Option<LibraryKind>,
+    /// The series the folder is for, if nearly all its comics are one.
+    series: Option<SeriesKey>,
+    /// Whether that series is on the pull list.
+    followed: bool,
     children: Vec<FolderNode>,
 }
+
+/// A folder is for a series if this share of its tagged comics are in it.
+const SERIES_FOLDER_SHARE: f32 = 0.8;
 
 impl FolderTree {
     /// `recent_since` is the "Recently Added" cutoff, in seconds since the Unix epoch.
@@ -76,6 +86,7 @@ impl FolderTree {
         for comic in comics {
             *direct_counts.entry(comic.folder()).or_default() += 1;
         }
+        let series = folder_series(roots, comics);
 
         let roots = roots
             .iter()
@@ -87,9 +98,11 @@ impl FolderTree {
                         folders.insert(ancestor);
                     }
                 }
-                let mut node = build_node(&root.path, &folders, &direct_counts);
+                let mut node = build_node(&root.path, &folders, &direct_counts, &series);
                 node.name = root.path.display().to_string();
                 node.kind = Some(root.kind);
+                // A whole library is never one series.
+                node.series = None;
                 node
             })
             .collect();
@@ -102,10 +115,24 @@ impl FolderTree {
         self.pull_new = new_issues;
     }
 
+    /// Which series are on the pull list, for the folders' menus.
+    pub fn set_followed(&mut self, followed: &HashSet<SeriesKey>) {
+        fn mark(node: &mut FolderNode, followed: &HashSet<SeriesKey>) {
+            node.followed = node.series.as_ref().is_some_and(|s| followed.contains(s));
+            for child in &mut node.children {
+                mark(child, followed);
+            }
+        }
+        for root in &mut self.roots {
+            mark(root, followed);
+        }
+    }
+
     /// Draws the tree. A non-empty `filter` shows only folders whose name
     /// contains it (case-insensitive), plus the folders leading to them.
     /// `reveal` expands the folders leading to that folder and scrolls to it.
-    pub fn show(&self, ui: &mut egui::Ui, scope: &Scope, filter: &str, reveal: Option<&Path>) -> Option<TreeAction> {
+    /// While `pull_list` is shown, it's the selected entry rather than `scope`.
+    pub fn show(&self, ui: &mut egui::Ui, scope: &Scope, pull_list: bool, filter: &str, reveal: Option<&Path>) -> Option<TreeAction> {
         let needle = filter.trim().to_lowercase();
         let filter = if needle.is_empty() { Filter::Off } else { Filter::Searching(&needle) };
         let mut action = None;
@@ -115,7 +142,7 @@ impl FolderTree {
             (Scope::Recent, "clock", "Recently Added", self.recent),
         ];
         for (entry, icon, name, count) in entries {
-            let is_selected = *scope == entry;
+            let is_selected = !pull_list && *scope == entry;
             let mut response = entry_label(ui, is_selected, icon, name, count);
             if entry == Scope::Recent {
                 response = response.on_hover_text("Newest first. Change how far back it looks in Settings.");
@@ -142,15 +169,14 @@ impl FolderTree {
                 }
             });
         }
-        // Opens a window rather than showing comics, so it's never selected.
-        let pull = entry_label(ui, false, "bookmarks", "Pull List", self.pull_new)
+        let pull = entry_label(ui, pull_list, "bookmarks", "Pull List", self.pull_new)
             .on_hover_text("New and upcoming issues of the series you follow, from ComicVine");
-        if pull.clicked() {
+        if pull.clicked() && !pull_list {
             action = Some(TreeAction::PullList);
         }
         ui.separator();
 
-        let selected = scope.folder();
+        let selected = if pull_list { None } else { scope.folder() };
 
         let mut any_shown = false;
         for root in &self.roots {
@@ -182,11 +208,37 @@ fn click_action(already_selected: bool, scope: Scope) -> TreeAction {
     if already_selected { TreeAction::Refresh(scope.folder().map(Path::to_path_buf)) } else { TreeAction::Select(scope) }
 }
 
-fn build_node(path: &Path, folders: &BTreeSet<&Path>, direct_counts: &BTreeMap<&Path, usize>) -> FolderNode {
+/// The series each folder is for: the one nearly all the tagged comics
+/// directly in it are in. Not those in subfolders: a folder of series
+/// folders, like a publisher's or a manga source's, is for none of them,
+/// even if one is much bigger than the rest. Library folders are for none.
+fn folder_series(roots: &[Root], comics: &[ComicRecord]) -> HashMap<PathBuf, SeriesKey> {
+    let mut counts: HashMap<&Path, HashMap<SeriesKey, usize>> = HashMap::new();
+    for comic in comics.iter().filter(|c| !roots.iter().any(|r| r.path == c.folder())) {
+        if let Some(key) = SeriesKey::of(comic) {
+            *counts.entry(comic.folder()).or_default().entry(key).or_default() += 1;
+        }
+    }
+    counts
+        .into_iter()
+        .filter_map(|(folder, series)| {
+            let total: usize = series.values().sum();
+            let (key, count) = series.into_iter().max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))?;
+            (count as f32 >= total as f32 * SERIES_FOLDER_SHARE).then(|| (folder.to_path_buf(), key))
+        })
+        .collect()
+}
+
+fn build_node(
+    path: &Path,
+    folders: &BTreeSet<&Path>,
+    direct_counts: &BTreeMap<&Path, usize>,
+    series: &HashMap<PathBuf, SeriesKey>,
+) -> FolderNode {
     let mut children: Vec<FolderNode> = folders
         .iter()
         .filter(|f| f.parent() == Some(path))
-        .map(|child| build_node(child, folders, direct_counts))
+        .map(|child| build_node(child, folders, direct_counts, series))
         .collect();
     children.sort_by(|a, b| natural_cmp(&a.name, &b.name));
 
@@ -199,6 +251,8 @@ fn build_node(path: &Path, folders: &BTreeSet<&Path>, direct_counts: &BTreeMap<&
             .unwrap_or_default(),
         comic_count: own + children.iter().map(|c| c.comic_count).sum::<usize>(),
         kind: None,
+        series: series.get(path).cloned(),
+        followed: false,
         children,
     }
 }
@@ -281,6 +335,23 @@ fn show_node(
                 *action = Some(TreeAction::StoryArcs(node.path.clone()));
                 ui.close();
             }
+            if let Some(series) = &node.series {
+                let follow = !node.followed;
+                let (icon, text) = if follow {
+                    ("bookmark-new", format!("Follow “{}” in Pull List", series.label()))
+                } else {
+                    ("bookmark-remove", format!("Unfollow “{}”", series.label()))
+                };
+                let hover = if follow {
+                    "Show its new and upcoming issues (or chapters) in the Pull List"
+                } else {
+                    "Take it off the Pull List"
+                };
+                if ui.add(icons::button(icon, "", &text)).on_hover_text(hover).clicked() {
+                    *action = Some(TreeAction::Follow { series: series.clone(), follow });
+                    ui.close();
+                }
+            }
             if ui.add(icons::button("folder-open", "", "Open in File Manager")).clicked() {
                 *action = Some(TreeAction::OpenInFileManager(node.path.clone()));
                 ui.close();
@@ -332,4 +403,47 @@ fn show_node(
         }
     });
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::archive::Format;
+
+    fn comic(path: &str, series: &str) -> ComicRecord {
+        let mut comic = ComicRecord {
+            path: PathBuf::from(path),
+            size: 1,
+            modified: 0,
+            added: 0,
+            format: Format::Cbz,
+            page_count: 20,
+            compressed: false,
+            meta: Default::default(),
+        };
+        comic.meta.has_info = true;
+        comic.meta.series = series.into();
+        comic
+    }
+
+    #[test]
+    fn finds_the_series_a_folder_is_for() {
+        let roots = [Root { path: PathBuf::from("/m"), kind: LibraryKind::Manga }];
+        let mut comics: Vec<ComicRecord> = (0..9).map(|i| comic(&format!("/m/src/Kingdom/{i}.cbz"), "Kingdom")).collect();
+        // A stray chapter tagged otherwise doesn't stop it.
+        comics.push(comic("/m/src/Kingdom/x.cbz", "Kingdom Gaiden"));
+        comics.push(comic("/m/src/Real/1.cbz", "Real"));
+        comics.push(comic("/m/src/Real/2.cbz", "Real"));
+        let series = folder_series(&roots, &comics);
+        assert_eq!(series.get(Path::new("/m/src/Kingdom")).map(|s| s.series.as_str()), Some("Kingdom"));
+        assert_eq!(series.get(Path::new("/m/src/Real")).map(|s| s.series.as_str()), Some("Real"));
+        assert_eq!(series.get(Path::new("/m/src")).map(|s| s.series.as_str()), None, "a source folder of many series");
+
+        let mut tree = FolderTree::build(&roots, &comics, 0);
+        tree.set_followed(&HashSet::from([SeriesKey { series: "Real".into() }]));
+        let source = &tree.roots[0].children[0];
+        assert!(tree.roots[0].series.is_none() && source.series.is_none());
+        let followed: Vec<(&str, bool)> = source.children.iter().map(|c| (c.name.as_str(), c.followed)).collect();
+        assert_eq!(followed, [("Kingdom", false), ("Real", true)]);
+    }
 }

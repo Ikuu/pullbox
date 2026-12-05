@@ -22,9 +22,12 @@ A desktop app for managing, tagging and compressing CBZ/CBR comic libraries.
 - **Pull list**: follow the series you're reading (**Pull List** in the
   sidebar or File menu; the first time, series with an issue from the last six
   months are offered) and Pullbox checks ComicVine for issues you don't have:
-  new ones since your latest, ones coming soon, and gaps in your run. Each
-  links to its ComicVine page. The series you follow are shown as covers:
-  your newest issue, or the newest one out if you don't have it yet. It checks again when opened if the last check
+  new ones since your latest, ones coming soon, and gaps in your run. It
+  takes the place of the comics while it's shown; pick a folder to go back.
+  New and upcoming issues are shown as covers that link to their ComicVine
+  page. Each series you follow is a card with its cover (your newest issue,
+  or the newest one out if you don't have it yet) and every issue that's
+  new, announced or missing. It checks again when opened if the last check
   was over 12 hours ago, or on **Check Now**. Needs a ComicVine API key.
   ComicVine rarely lists issues before they're out and doesn't say when a
   series has ended, so a series with nothing new for three months is marked
@@ -32,6 +35,19 @@ A desktop app for managing, tagging and compressing CBZ/CBR comic libraries.
   account (Settings), the pull list also shows whether each series is
   ongoing, completed, cancelled or on hiatus, and issues announced before
   ComicVine lists them.
+
+  Manga can be followed too, from **Choose Series…** or by right-clicking a
+  series' folder (**Follow “…” in Pull List** works for comic folders as
+  well). New chapters come from [MangaUpdates](https://www.mangaupdates.com),
+  which needs no account, and whether a manga is ongoing, finished or on
+  hiatus from AniList. MangaUpdates lists the chapters scanlation groups and
+  English publishers release, so it can fall behind a series no group is
+  translating; the pull list says when it's behind your own chapters. With a
+  [Suwayomi](https://github.com/Suwayomi/Suwayomi-Server) server (address and
+  login in Settings), it also lists the chapters on the sources Suwayomi
+  reads, and a manga's card opens it in Suwayomi's web interface. A manga's
+  new chapters are every one after your highest numbered, so following one
+  you're partway through shows how far behind you are.
 - **Library stats**: total size, space saved by compression, untagged
   comics, and size by format, series and publisher, for the whole library
   (File menu) or one folder (right-click it). Savings are only known for comics

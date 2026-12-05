@@ -19,6 +19,10 @@ pub struct Settings {
     /// announced issues.
     pub metron_username: String,
     pub metron_password: String,
+    /// An optional Suwayomi server, for new chapters of followed manga.
+    pub suwayomi_url: String,
+    pub suwayomi_username: String,
+    pub suwayomi_password: String,
     /// The view the comic pane opens in.
     pub default_view: ViewMode,
     /// How far back "Recently Added" looks.
@@ -36,6 +40,9 @@ impl Default for Settings {
             comicvine_ignored_publishers: Vec::new(),
             metron_username: String::new(),
             metron_password: String::new(),
+            suwayomi_url: String::new(),
+            suwayomi_username: String::new(),
+            suwayomi_password: String::new(),
             default_view: ViewMode::default(),
             recent_days: 30,
             show_details: true,
@@ -66,6 +73,26 @@ impl Settings {
     pub fn metron_login(&self) -> Option<(String, String)> {
         let username = self.metron_username.trim();
         (!username.is_empty() && !self.metron_password.is_empty()).then(|| (username.to_owned(), self.metron_password.clone()))
+    }
+
+    /// The Suwayomi server and its login, if an address is set.
+    pub fn suwayomi_login(&self) -> Option<crate::suwayomi::Login> {
+        let url = self.suwayomi_url.trim();
+        (!url.is_empty()).then(|| crate::suwayomi::Login {
+            url: url.to_owned(),
+            username: self.suwayomi_username.trim().to_owned(),
+            password: self.suwayomi_password.clone(),
+        })
+    }
+
+    /// What a pull list check can use.
+    pub fn pull_logins(&self) -> crate::library::pull_check::Logins {
+        crate::library::pull_check::Logins {
+            comicvine_key: self.comicvine_api_key.clone(),
+            ignored_publishers: self.comicvine_ignored_publishers.clone(),
+            metron: self.metron_login(),
+            suwayomi: self.suwayomi_login(),
+        }
     }
 
     /// Loads settings, falling back to defaults if the file is missing or invalid.

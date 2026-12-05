@@ -23,6 +23,7 @@ const SEARCH_QUERY: &str = "query ($search: String) {
       title { romaji english native }
       synonyms
       format
+      status
       countryOfOrigin
       startDate { year month }
       volumes
@@ -39,6 +40,10 @@ const SEARCH_QUERY: &str = "query ($search: String) {
   }
 }";
 
+const STATUS_QUERY: &str = "query ($id: Int) {
+  Media(id: $id, type: MANGA) { id title { romaji english native } synonyms status coverImage { medium large } }
+}";
+
 /// A manga (or manhwa, light novel, …) on AniList.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -51,6 +56,9 @@ pub struct Media {
     /// `MANGA`, `NOVEL` or `ONE_SHOT`.
     #[serde(default, deserialize_with = "nullable")]
     pub format: String,
+    /// `RELEASING`, `FINISHED`, `HIATUS`, `CANCELLED` or `NOT_YET_RELEASED`.
+    #[serde(default, deserialize_with = "nullable")]
+    pub status: String,
     /// ISO 3166 code: `JP`, `KR`, `CN`, `TW`, …
     #[serde(default, deserialize_with = "nullable")]
     pub country_of_origin: String,
@@ -157,6 +165,19 @@ impl Media {
         cover.large.as_deref().or(cover.medium.as_deref())
     }
 
+    /// Its status as the pull list shows it: "Ongoing", "Completed",
+    /// "Cancelled", "Hiatus", or empty if unknown.
+    pub fn status_label(&self) -> &'static str {
+        match self.status.as_str() {
+            "RELEASING" => "Ongoing",
+            "FINISHED" => "Completed",
+            "CANCELLED" => "Cancelled",
+            "HIATUS" => "Hiatus",
+            "NOT_YET_RELEASED" => "Not yet released",
+            _ => "",
+        }
+    }
+
     /// "Manga", "Manhwa", "Light Novel", …
     pub fn kind_label(&self) -> &'static str {
         match (self.format.as_str(), self.country_of_origin.as_str()) {
@@ -185,6 +206,12 @@ struct Response<T> {
 struct ApiError {
     #[serde(default, deserialize_with = "nullable")]
     message: String,
+}
+
+#[derive(Deserialize)]
+struct StatusData {
+    #[serde(rename = "Media")]
+    media: Media,
 }
 
 #[derive(Deserialize)]
@@ -219,6 +246,12 @@ impl Client {
     pub fn search(&mut self, query: &str) -> Result<Vec<Media>> {
         let data: SearchData = self.post(SEARCH_QUERY, serde_json::json!({ "search": query }))?;
         Ok(data.page.media)
+    }
+
+    /// A manga's names, status and cover, by its ID.
+    pub fn media_status(&mut self, id: u64) -> Result<Media> {
+        let data: StatusData = self.post(STATUS_QUERY, serde_json::json!({ "id": id }))?;
+        Ok(data.media)
     }
 
     fn post<T: DeserializeOwned>(&mut self, query: &str, variables: serde_json::Value) -> Result<T> {

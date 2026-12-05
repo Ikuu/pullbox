@@ -15,7 +15,7 @@ use crate::library::{ComicRecord, Database, LibraryKind, Root, kind_of, pull_lis
 use crate::ui::{
     ALREADY_COMPRESSED, AboutDialog, AddFolderDialog, AddFolderOutcome, AniListDialog, AniListTarget, ComicAction, ComicGrid, ComicTable, ComicVineDialog, ComicVineTarget, ComicView, CompressDialog, CompressOutcome,
     DetailsPane, EditorOutcome, ErrorsDialog, FieldValues, FolderTree, HealthDialog, HealthOutcome, InfoEditor, PageEditor,
-    PageEditorOutcome, PullListDialog, PullListOutcome, QuitOutcome, Scope, ScrapeOutcome,
+    PageEditorOutcome, PullListOutcome, PullListView, QuitOutcome, Scope, ScrapeOutcome,
     ArcsOutcome, Selection, SeriesCheckDialog, SeriesCheckOutcome, SettingsDialog, SettingsOutcome, StatsDialog,
     StoryArcsDialog, ToastKind, Toasts,
     TreeAction, comic_grid, progress_bar,
@@ -67,7 +67,10 @@ pub struct PullboxApp {
     series_check: Option<SeriesCheckDialog>,
     health: Option<HealthDialog>,
     page_editor: Option<PageEditor>,
-    pull_list: Option<PullListDialog>,
+    /// Kept once made, so a check carries on while the library is shown.
+    pull_list: Option<PullListView>,
+    /// The pull list is shown in place of the comics.
+    pull_list_open: bool,
     stats: Option<StatsDialog>,
     story_arcs: Option<StoryArcsDialog>,
     about: Option<AboutDialog>,
@@ -147,6 +150,7 @@ impl PullboxApp {
             health: None,
             page_editor: None,
             pull_list: None,
+            pull_list_open: false,
             stats: None,
             story_arcs: None,
             about: None,
@@ -176,23 +180,47 @@ impl PullboxApp {
         self.tree = FolderTree::build(&self.roots, &self.comics, self.recent_since);
         self.update_pull_count()?;
         if let Some(pull_list) = &mut self.pull_list {
-            pull_list.update_comics(&self.db, &self.comics)?;
+            pull_list.update_comics(&self.db, &self.comics, &self.roots)?;
         }
         self.refresh_visible();
         Ok(())
     }
 
-    /// Counts the pull list's new issues for the sidebar.
+    /// Counts the pull list's new issues for the sidebar, and marks the
+    /// followed series in the folders' menus.
     fn update_pull_count(&mut self) -> Result<()> {
         let follows = self.db.follows()?;
         let count = if follows.is_empty() {
             0
         } else {
             let owned = pull_list::owned_issues(&self.comics);
-            pull_list::report(&follows, &self.db.pull_issues()?, &self.db.metron_issues()?, &owned, &today()).new_count()
+            let manga = pull_list::manga_series(&self.comics, &self.roots);
+            pull_list::report(&follows, &self.db.listings()?, &owned, &manga, &today()).new_count()
         };
         self.tree.set_pull_count(count);
+        self.tree.set_followed(&follows.into_iter().map(|f| f.key).collect());
         Ok(())
+    }
+
+    /// Follows a series on the pull list from a folder's menu, or stops.
+    fn set_following(&mut self, ctx: &egui::Context, series: &pull_list::SeriesKey, follow: bool) {
+        let result = if follow { self.db.follow(series) } else { self.db.unfollow(series) };
+        if let Err(e) = result {
+            return self.report_error(Err(e));
+        }
+        if let Some(view) = &mut self.pull_list {
+            let changed = view.follows_changed(&self.db, ctx);
+            self.report_error(changed);
+        }
+        let counted = self.update_pull_count();
+        self.report_error(counted);
+        let name = series.label();
+        let text = match (follow, self.pull_list.is_some()) {
+            (true, true) => format!("Following “{name}” in the Pull List"),
+            (true, false) => format!("Following “{name}”. The Pull List checks it when it's next opened"),
+            (false, _) => format!("No longer following “{name}”"),
+        };
+        self.notify(ToastKind::Info, text);
     }
 
     fn refresh_visible(&mut self) {
@@ -520,7 +548,7 @@ impl PullboxApp {
                 let recent_changed = settings.recent_days != self.settings.recent_days;
                 self.settings = settings;
                 if let Some(pull_list) = &mut self.pull_list {
-                    pull_list.set_logins(self.settings.comicvine_api_key.clone(), self.settings.metron_login());
+                    pull_list.set_logins(self.settings.pull_logins());
                 }
                 let saved = self.settings.save();
                 self.report_error(saved);
@@ -623,29 +651,43 @@ impl PullboxApp {
 
     // ----- pull list -----
 
+    /// Shows the pull list in place of the comics.
     fn open_pull_list(&mut self, ctx: &egui::Context) {
-        if self.pull_list.is_some() {
+        if let Some(view) = &mut self.pull_list {
+            view.check_if_stale(ctx);
+            self.pull_list_open = true;
             return;
         }
-        let dialog = PullListDialog::new(
+        let view = PullListView::new(
             &self.db,
             self.db_path.clone(),
             self.comics.clone(),
             &self.roots,
-            self.settings.comicvine_api_key.clone(),
-            self.settings.metron_login(),
-            self.settings.comicvine_ignored_publishers.clone(),
+            self.settings.pull_logins(),
             ctx,
         );
-        match dialog {
-            Ok(dialog) => self.pull_list = Some(dialog),
+        match view {
+            Ok(view) => {
+                self.pull_list = Some(view);
+                self.pull_list_open = true;
+            }
             Err(e) => self.report_error(Err(e)),
         }
     }
 
-    fn show_pull_list(&mut self, ctx: &egui::Context) {
-        let Some(dialog) = &mut self.pull_list else { return };
-        match dialog.show(ctx, &self.db, &mut self.thumbnails) {
+    /// Takes in what a pull list check found, shown or not.
+    fn poll_pull_list(&mut self) {
+        if let Some(view) = &mut self.pull_list
+            && view.poll(&self.db)
+        {
+            let counted = self.update_pull_count();
+            self.report_error(counted);
+        }
+    }
+
+    fn show_pull_list(&mut self, ui: &mut egui::Ui) {
+        let Some(view) = &mut self.pull_list else { return };
+        match view.show(ui, &self.db, &mut self.thumbnails) {
             Some(PullListOutcome::Changed) => {
                 let counted = self.update_pull_count();
                 self.report_error(counted);
@@ -655,7 +697,6 @@ impl PullboxApp {
                 self.settings_dialog = Some(SettingsDialog::new(self.settings.clone(), Some(message)));
             }
             Some(PullListOutcome::Show(path)) => self.show_comic(&path),
-            Some(PullListOutcome::Close) => self.pull_list = None,
             None => {}
         }
     }
@@ -841,6 +882,7 @@ impl PullboxApp {
 
     /// Selects a comic in the library and scrolls to it, showing its folder.
     fn show_comic(&mut self, path: &Path) {
+        self.pull_list_open = false;
         let Some(comic) = self.comics.iter().find(|c| c.path == path) else {
             return self.notify(ToastKind::Info, "That comic is no longer in the library");
         };
@@ -929,6 +971,7 @@ impl PullboxApp {
     fn handle_tree_action(&mut self, action: TreeAction, ctx: &egui::Context) {
         match action {
             TreeAction::Select(scope) => {
+                self.pull_list_open = false;
                 self.table.sort_for_scope(&scope);
                 self.filter.scope = scope;
                 // Picking a folder means "show me this folder", not "search within it".
@@ -940,6 +983,7 @@ impl PullboxApp {
             TreeAction::Stats(folder) => self.open_stats(folder),
             TreeAction::CheckArchives(folder) => self.open_health(ctx, folder),
             TreeAction::PullList => self.open_pull_list(ctx),
+            TreeAction::Follow { series, follow } => self.set_following(ctx, &series, follow),
             TreeAction::StoryArcs(folder) => self.open_story_arcs(&folder),
             TreeAction::RemoveRoot(root) => self.remove_root(&root),
             TreeAction::SetKind(root, kind) => self.set_root_kind(&root, kind),
@@ -982,7 +1026,7 @@ impl PullboxApp {
                     ui.close();
                     self.open_series_check(ui.ctx(), None);
                 }
-                if ui.add_enabled(can_check, icons::button("bookmarks", "", "Pull List…")).clicked() {
+                if ui.add_enabled(can_check, icons::button("bookmarks", "", "Pull List")).clicked() {
                     ui.close();
                     self.open_pull_list(ui.ctx());
                 }
@@ -1237,6 +1281,7 @@ impl eframe::App for PullboxApp {
         theme::reload_if_changed(&ctx);
         self.poll_scan();
         self.poll_job();
+        self.poll_pull_list();
         self.thumbnails.begin_frame(&ctx);
         if !self.modal_open() && ctx.input(|i| i.key_pressed(egui::Key::F5)) {
             self.refresh(&ctx, self.filter.scope.folder().map(Path::to_path_buf));
@@ -1272,7 +1317,7 @@ impl eframe::App for PullboxApp {
                     .auto_shrink(false)
                     .show(ui, |ui| {
                         let reveal = self.tree_reveal.take();
-                        self.tree.show(ui, &self.filter.scope, &self.tree_filter, reveal.as_deref())
+                        self.tree.show(ui, &self.filter.scope, self.pull_list_open, &self.tree_filter, reveal.as_deref())
                     })
                     .inner
             })
@@ -1282,13 +1327,15 @@ impl eframe::App for PullboxApp {
         }
 
         // Added after the tree, so it spans only the comic and details panes.
+        // The pull list takes the place of all three.
+        let pull_list = self.pull_list_open && self.pull_list.is_some();
         let mut actions = Vec::new();
-        if !self.roots.is_empty() {
+        if !self.roots.is_empty() && !pull_list {
             let toolbar = egui::Panel::top("toolbar").frame(bar(egui::Margin::symmetric(10, 8)));
             actions.extend(toolbar.show(ui, |ui| self.toolbar(ui)).inner);
         }
 
-        if self.settings.show_details && !self.roots.is_empty() {
+        if self.settings.show_details && !self.roots.is_empty() && !pull_list {
             // Fixed, so it doesn't change size as different comics are selected.
             let details = egui::Panel::right("details")
                 .resizable(false)
@@ -1313,6 +1360,10 @@ impl eframe::App for PullboxApp {
             ..Default::default()
         });
         egui::CentralPanel::default().frame(view_frame).show(ui, |ui| {
+            if pull_list {
+                egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 8, top: 8, bottom: 0 }).show(ui, |ui| self.show_pull_list(ui));
+                return;
+            }
             if self.roots.is_empty() {
                 self.empty_library_hint(ui);
                 return;
@@ -1333,7 +1384,6 @@ impl eframe::App for PullboxApp {
         self.show_errors_dialog(&ctx);
         self.show_series_check(&ctx);
         self.show_health(&ctx);
-        self.show_pull_list(&ctx);
         self.show_page_editor(&ctx);
         if let Some(stats) = &mut self.stats && !stats.show(&ctx) {
             self.stats = None;

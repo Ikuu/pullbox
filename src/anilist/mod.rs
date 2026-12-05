@@ -6,7 +6,7 @@ mod mapping;
 mod matching;
 mod worker;
 
-pub use api::Media;
+pub use api::{Client, Media};
 pub use mapping::comicinfo_values;
 pub use matching::{MangaLookup, best_match};
 pub use worker::{Event, Request, Session};

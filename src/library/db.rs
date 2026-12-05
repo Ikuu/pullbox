@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::model::{ComicMeta, ComicRecord, LibraryKind, Root};
-use super::pull_list::{Follow, MetronSeries, SeriesKey};
+use super::pull_list::{Follow, Listings, MangaChapter, MangaSeries, MetronSeries, SeriesKey};
 use crate::archive::Format;
 use crate::comicvine::{Image, ListedIssue};
 use crate::metron;
@@ -17,7 +17,7 @@ use crate::metron;
 const COMIC_DATA_TABLES: [&str; 2] = ["collects", "original_sizes"];
 
 /// Bump when the schema changes and add a step to `migrate`.
-const SCHEMA_VERSION: i32 = 11;
+const SCHEMA_VERSION: i32 = 12;
 
 pub struct Database {
     conn: Connection,
@@ -182,6 +182,27 @@ impl Database {
                  CREATE INDEX IF NOT EXISTS metron_issues_series ON metron_issues (metron_series);",
             )?;
         }
+        if version < 12 && !self.has_column("follows", "mangaupdates_series")? {
+            // Manga on the pull list: where their chapters and status come
+            // from, and the chapters each source lists, by followed name.
+            self.conn.execute_batch(
+                "ALTER TABLE follows ADD COLUMN mangaupdates_series INTEGER;
+                 ALTER TABLE follows ADD COLUMN mangaupdates_url TEXT NOT NULL DEFAULT '';
+                 ALTER TABLE follows ADD COLUMN anilist_id INTEGER;
+                 ALTER TABLE follows ADD COLUMN manga_cover TEXT NOT NULL DEFAULT '';
+                 ALTER TABLE follows ADD COLUMN manga_status TEXT NOT NULL DEFAULT '';
+                 ALTER TABLE follows ADD COLUMN manga_status_checked INTEGER;
+                 CREATE TABLE IF NOT EXISTS manga_chapters (
+                     series   TEXT NOT NULL,
+                     source   TEXT NOT NULL,
+                     number   TEXT NOT NULL,
+                     released TEXT,
+                     url      TEXT NOT NULL DEFAULT '',
+                     note     TEXT NOT NULL DEFAULT '',
+                     PRIMARY KEY (series, source, number)
+                 );",
+            )?;
+        }
         // Never lower the version: a newer build may have upgraded the database.
         if version < SCHEMA_VERSION {
             self.conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -270,8 +291,11 @@ impl Database {
     // ----- pull list -----
 
     pub fn follows(&self) -> Result<Vec<Follow>> {
-        let mut stmt = self.conn.prepare("SELECT series, cv_volume, cv_name, checked, metron_series, metron_status, metron_type, metron_checked
-             FROM follows ORDER BY series")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT series, cv_volume, cv_name, checked, metron_series, metron_status, metron_type, metron_checked,
+                    mangaupdates_series, mangaupdates_url, anilist_id, manga_cover, manga_status, manga_status_checked
+             FROM follows ORDER BY series",
+        )?;
         let follows = stmt
             .query_map([], |r| {
                 Ok(Follow {
@@ -284,6 +308,14 @@ impl Database {
                         status: r.get(5)?,
                         series_type: r.get(6)?,
                         checked: r.get(7)?,
+                    },
+                    manga: MangaSeries {
+                        mangaupdates: r.get::<_, Option<i64>>(8)?.map(|id| id as u64),
+                        mangaupdates_url: r.get(9)?,
+                        anilist: r.get::<_, Option<i64>>(10)?.map(|id| id as u64),
+                        cover: r.get(11)?,
+                        status: r.get(12)?,
+                        status_checked: r.get(13)?,
                     },
                 })
             })?
@@ -309,7 +341,72 @@ impl Database {
             "DELETE FROM metron_issues WHERE metron_series NOT IN (SELECT metron_series FROM follows WHERE metron_series IS NOT NULL)",
             [],
         )?;
+        self.conn.execute("DELETE FROM manga_chapters WHERE series = ?1", params![key.series])?;
         Ok(())
+    }
+
+    /// Records where a followed manga's chapters and status come from.
+    pub fn set_follow_manga(&self, key: &SeriesKey, manga: &MangaSeries) -> Result<()> {
+        self.conn.execute(
+            "UPDATE follows SET mangaupdates_series = ?2, mangaupdates_url = ?3, anilist_id = ?4, manga_cover = ?5,
+                    manga_status = ?6, manga_status_checked = ?7
+             WHERE series = ?1",
+            params![
+                key.series,
+                manga.mangaupdates.map(|id| id as i64),
+                manga.mangaupdates_url,
+                manga.anilist.map(|id| id as i64),
+                manga.cover,
+                manga.status,
+                manga.status_checked
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Replaces the chapters one source lists for a followed manga.
+    pub fn save_manga_chapters(&mut self, key: &SeriesKey, source: &str, chapters: &[MangaChapter]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM manga_chapters WHERE series = ?1 AND source = ?2", params![key.series, source])?;
+        {
+            let mut insert = tx.prepare(
+                "INSERT OR REPLACE INTO manga_chapters (series, source, number, released, url, note)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for c in chapters {
+                insert.execute(params![key.series, source, c.number, c.released, c.url, c.note])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Marks a followed series as checked at `now`.
+    pub fn set_follow_checked(&self, key: &SeriesKey, now: i64) -> Result<()> {
+        self.conn.execute("UPDATE follows SET checked = ?2 WHERE series = ?1", params![key.series, now])?;
+        Ok(())
+    }
+
+    /// The stored chapters of each followed manga, by its name.
+    pub fn manga_chapters(&self) -> Result<HashMap<String, Vec<MangaChapter>>> {
+        let mut stmt = self.conn.prepare("SELECT series, source, number, released, url, note FROM manga_chapters")?;
+        let mut chapters: HashMap<String, Vec<MangaChapter>> = HashMap::new();
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                MangaChapter { source: r.get(1)?, number: r.get(2)?, released: r.get(3)?, url: r.get(4)?, note: r.get(5)? },
+            ))
+        })?;
+        for row in rows {
+            let (series, chapter) = row?;
+            chapters.entry(series).or_default().push(chapter);
+        }
+        Ok(chapters)
+    }
+
+    /// Everything fetched for the followed series.
+    pub fn listings(&self) -> Result<Listings> {
+        Ok(Listings { comicvine: self.pull_issues()?, metron: self.metron_issues()?, manga: self.manga_chapters()? })
     }
 
     /// Records which ComicVine series a followed series is.

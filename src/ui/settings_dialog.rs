@@ -13,13 +13,14 @@ pub struct SettingsDialog {
     settings: Settings,
     show_key: bool,
     show_password: bool,
+    show_suwayomi_password: bool,
     /// Shown above the form, e.g. why the dialog was opened.
     message: Option<String>,
 }
 
 impl SettingsDialog {
     pub fn new(settings: Settings, message: Option<String>) -> Self {
-        Self { settings, show_key: false, show_password: false, message }
+        Self { settings, show_key: false, show_password: false, show_suwayomi_password: false, message }
     }
 
     pub fn show(&mut self, ctx: &egui::Context) -> Option<SettingsOutcome> {
@@ -84,6 +85,39 @@ impl SettingsDialog {
                 ui.end_row();
             });
             ui.hyperlink_to("Make a free account", metron::SIGN_UP_URL);
+            ui.add_space(8.0);
+
+            ui.strong("Suwayomi server (optional)");
+            ui.label(
+                egui::RichText::new(
+                    "Lets the pull list show new chapters of followed manga from the sources your Suwayomi \
+                     server reads, alongside MangaUpdates. Leave the username empty if it has no login.",
+                )
+                .small()
+                .weak(),
+            );
+            egui::Grid::new("suwayomi_login").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+                ui.label("Address");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.settings.suwayomi_url)
+                        .hint_text("https://manga.example.com")
+                        .desired_width(240.0),
+                );
+                ui.end_row();
+                ui.label("Username");
+                ui.add(egui::TextEdit::singleline(&mut self.settings.suwayomi_username).desired_width(240.0));
+                ui.end_row();
+                ui.label("Password");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.settings.suwayomi_password)
+                            .password(!self.show_suwayomi_password)
+                            .desired_width(240.0),
+                    );
+                    ui.checkbox(&mut self.show_suwayomi_password, "Show");
+                });
+                ui.end_row();
+            });
             ui.separator();
 
             let mut outcome = None;
@@ -91,6 +125,8 @@ impl SettingsDialog {
                 if ui.button("Save").clicked() {
                     self.settings.comicvine_api_key = self.settings.comicvine_api_key.trim().to_owned();
                     self.settings.metron_username = self.settings.metron_username.trim().to_owned();
+                    self.settings.suwayomi_url = self.settings.suwayomi_url.trim().trim_end_matches('/').to_owned();
+                    self.settings.suwayomi_username = self.settings.suwayomi_username.trim().to_owned();
                     outcome = Some(SettingsOutcome::Save(self.settings.clone()));
                 }
                 if ui.button("Cancel").clicked() {

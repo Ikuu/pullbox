@@ -1,7 +1,7 @@
 //! The pull list: series the user follows, and their issues on ComicVine
 //! that aren't in the library yet.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::{ComicRecord, LibraryKind, Root, kind_of};
 use crate::comicvine::{Image, ListedIssue, normalize_number};
@@ -38,6 +38,57 @@ pub struct Follow {
     /// When its issues were last fetched, in seconds since the Unix epoch.
     pub checked: Option<i64>,
     pub metron: MetronSeries,
+    /// Where its chapters come from, if it's a manga.
+    pub manga: MangaSeries,
+}
+
+/// Where a followed manga's chapters and status come from.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MangaSeries {
+    /// Its MangaUpdates series: `Some(0)` if MangaUpdates doesn't have it,
+    /// `None` if that isn't known yet.
+    pub mangaupdates: Option<u64>,
+    /// Its page on MangaUpdates.
+    pub mangaupdates_url: String,
+    /// Its AniList entry, likewise.
+    pub anilist: Option<u64>,
+    /// A picture of its cover, from AniList or MangaUpdates.
+    pub cover: String,
+    /// What AniList says: "Ongoing", "Completed", "Cancelled", "Hiatus";
+    /// empty if unknown.
+    pub status: String,
+    /// When the status was last looked up, in seconds since the Unix epoch.
+    pub status_checked: Option<i64>,
+}
+
+/// Where a manga's chapter came from.
+pub const MANGAUPDATES: &str = "mangaupdates";
+pub const SUWAYOMI: &str = "suwayomi";
+
+/// A chapter of a followed manga that one source lists.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MangaChapter {
+    /// [`MANGAUPDATES`] or [`SUWAYOMI`].
+    pub source: String,
+    pub number: String,
+    /// `YYYY-MM-DD`, if known.
+    pub released: Option<String>,
+    /// Where to read or get it: the series on MangaUpdates, or the manga in
+    /// Suwayomi's web interface.
+    pub url: String,
+    /// Who released it ("Viz, MANGA Plus"), or the Suwayomi source.
+    pub note: String,
+}
+
+/// Everything fetched for the followed series.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Listings {
+    /// The issues of each ComicVine series.
+    pub comicvine: HashMap<u64, Vec<ListedIssue>>,
+    /// The issues of each Metron series.
+    pub metron: HashMap<u64, Vec<metron::Issue>>,
+    /// The chapters of each followed manga, by its name.
+    pub manga: HashMap<String, Vec<MangaChapter>>,
 }
 
 /// What Metron says about a followed series.
@@ -64,12 +115,17 @@ pub struct Suggestion {
     pub latest: (i32, i32),
 }
 
-/// Series in comic folders (manga aren't on ComicVine) with an issue
-/// cover-dated `since` (year, month) or later, newest first. Followed series
-/// are left out.
-pub fn suggestions(comics: &[ComicRecord], roots: &[Root], followed: &HashSet<SeriesKey>, since: (i32, i32)) -> Vec<Suggestion> {
+/// Series in folders of `kind` with an issue cover-dated `since` (year,
+/// month) or later, newest first. Followed series are left out.
+pub fn suggestions(
+    comics: &[ComicRecord],
+    roots: &[Root],
+    kind: LibraryKind,
+    followed: &HashSet<SeriesKey>,
+    since: (i32, i32),
+) -> Vec<Suggestion> {
     let mut found: HashMap<SeriesKey, Suggestion> = HashMap::new();
-    for comic in comics.iter().filter(|c| kind_of(roots, &c.path) == LibraryKind::Comic) {
+    for comic in comics.iter().filter(|c| kind_of(roots, &c.path) == kind) {
         let Some(key) = SeriesKey::of(comic).filter(|k| !followed.contains(k)) else { continue };
         let date = (comic.meta.year.unwrap_or(0), comic.meta.month.unwrap_or(1));
         let entry = found.entry(key.clone()).or_insert_with(|| Suggestion {
@@ -87,6 +143,19 @@ pub fn suggestions(comics: &[ComicRecord], roots: &[Root], followed: &HashSet<Se
     let mut suggestions: Vec<Suggestion> = found.into_values().filter(|s| s.latest >= since).collect();
     suggestions.sort_by(|a, b| b.latest.cmp(&a.latest).then_with(|| a.key.cmp(&b.key)));
     suggestions
+}
+
+/// The series that are manga: most of their comics are in manga folders.
+pub fn manga_series(comics: &[ComicRecord], roots: &[Root]) -> HashSet<SeriesKey> {
+    let mut counts: HashMap<SeriesKey, (usize, usize)> = HashMap::new();
+    for comic in comics {
+        if let Some(key) = SeriesKey::of(comic) {
+            let (manga, all) = counts.entry(key).or_default();
+            *manga += usize::from(kind_of(roots, &comic.path) == LibraryKind::Manga);
+            *all += 1;
+        }
+    }
+    counts.into_iter().filter(|(_, (manga, all))| manga * 2 > *all).map(|(key, _)| key).collect()
 }
 
 /// The year and month `months` before (year, month).
@@ -202,6 +271,13 @@ pub struct SeriesReport {
     pub key: SeriesKey,
     pub new: Vec<ListedIssue>,
     pub missing: Vec<ListedIssue>,
+    /// A manga, whose issues are chapters.
+    pub manga: bool,
+    /// How many are new: more than `new` for a manga far behind, as
+    /// only a manga's latest releases are fetched.
+    pub new_count: usize,
+    /// Which chapters are new, for a manga: "#29 to #284".
+    pub new_range: String,
 }
 
 /// The whole pull list.
@@ -228,37 +304,74 @@ pub struct Following {
     pub newest_owned: Option<ListedIssue>,
     /// The newest issue that's out.
     pub newest_out: Option<ListedIssue>,
-    /// The next issue announced, if any.
-    pub next: Option<ListedIssue>,
-    pub new: usize,
-    /// What Metron says about it, if anything.
-    pub metron: MetronSeries,
+    /// Out, and newer than the newest in the library. Oldest first. For a
+    /// manga, only those among its latest releases.
+    pub new: Vec<ListedIssue>,
+    /// How many are new: more than `new` for a manga far behind.
+    pub new_count: usize,
+    /// Which chapters are new, for a manga: "#29 to #284".
+    pub new_range: String,
+    /// Announced but not out yet. Soonest first.
+    pub upcoming: Vec<ListedIssue>,
+    /// Gaps between the oldest and newest in the library. Oldest first.
+    pub missing: Vec<ListedIssue>,
+    /// "Ongoing", "Completed", "Cancelled" or "Hiatus", from Metron (or
+    /// AniList for manga); empty if unknown.
+    pub status: String,
+    /// A manga, whose issues are chapters.
+    pub manga: bool,
+    /// Something worth knowing about where its issues came from.
+    pub note: Option<String>,
 }
 
 impl Report {
     pub fn new_count(&self) -> usize {
-        self.series.iter().map(|s| s.new.len()).sum()
+        self.series.iter().map(|s| s.new_count).sum()
     }
 }
 
+/// The pull list: where the library is up to with every followed series.
+/// `manga` are the series that are manga.
 pub fn report(
     follows: &[Follow],
-    issues: &HashMap<u64, Vec<ListedIssue>>,
-    metron_issues: &HashMap<u64, Vec<metron::Issue>>,
+    listings: &Listings,
     owned: &HashMap<SeriesKey, Owned>,
+    manga: &HashSet<SeriesKey>,
     today: &str,
 ) -> Report {
     let none = Owned::new();
     let mut report = Report::default();
     for follow in follows {
-        let from_comicvine = follow.cv_volume.filter(|_| follow.checked.is_some()).and_then(|v| issues.get(&v));
-        let from_metron = follow.metron.id.filter(|&id| id != 0).and_then(|id| metron_issues.get(&id));
-        let merged = merge_issues(from_comicvine.map(Vec::as_slice).unwrap_or_default(), from_metron.map(Vec::as_slice).unwrap_or_default());
-        let listed = (from_comicvine.is_some() || from_metron.is_some()).then_some(&merged);
         let series_owned = owned.get(&follow.key).unwrap_or(&none);
+        if manga.contains(&follow.key) {
+            let chapters = listings.manga.get(&follow.key.series).map(Vec::as_slice).unwrap_or_default();
+            let following = manga_following(follow, chapters, series_owned, today);
+            if follow.checked.is_none() {
+                report.unchecked.push(follow.key.clone());
+            } else if following.new.is_empty() {
+                report.up_to_date += 1;
+            } else {
+                report.series.push(SeriesReport {
+                    key: follow.key.clone(),
+                    new: following.new.clone(),
+                    missing: Vec::new(),
+                    manga: true,
+                    new_count: following.new_count,
+                    new_range: following.new_range.clone(),
+                });
+            }
+            report.following.push(following);
+            continue;
+        }
+
+        let from_comicvine = follow.cv_volume.filter(|_| follow.checked.is_some()).and_then(|v| listings.comicvine.get(&v));
+        let from_metron = follow.metron.id.filter(|&id| id != 0).and_then(|id| listings.metron.get(&id));
+        let merged = merge_issues(from_comicvine.map(Vec::as_slice).unwrap_or_default(), from_metron.map(Vec::as_slice).unwrap_or_default());
+        let listed = from_comicvine.is_some() || from_metron.is_some();
         let release = |i: &&ListedIssue| i.store_date.clone().or(i.cover_date.clone());
         let all = merged.as_slice();
-        let series_status = status(all, series_owned, today);
+        let status = status(all, series_owned, today);
+        let cloned = |list: &[&ListedIssue]| list.iter().map(|&i| i.clone()).collect::<Vec<_>>();
         report.following.push(Following {
             key: follow.key.clone(),
             checked: follow.checked.is_some(),
@@ -268,11 +381,16 @@ pub fn report(
                 .filter(|i| release(i).is_some_and(|date| date.as_str() <= today))
                 .max_by_key(|i| (i.cover_date.clone(), i.id))
                 .cloned(),
-            next: series_status.upcoming.first().map(|&i| i.clone()),
-            new: series_status.new.len(),
-            metron: follow.metron.clone(),
+            new: cloned(&status.new),
+            new_count: status.new.len(),
+            new_range: String::new(),
+            upcoming: cloned(&status.upcoming),
+            missing: cloned(&status.missing),
+            status: follow.metron.status.clone(),
+            manga: false,
+            note: None,
         });
-        let Some(listed) = listed else {
+        if !listed {
             if follow.checked.is_none() {
                 report.unchecked.push(follow.key.clone());
             } else {
@@ -280,16 +398,21 @@ pub fn report(
                 report.up_to_date += 1;
             }
             continue;
-        };
-        let status = status(listed, owned.get(&follow.key).unwrap_or(&none), today);
+        }
         if status.is_empty() {
             report.up_to_date += 1;
             continue;
         }
-        let cloned = |list: &[&ListedIssue]| list.iter().map(|&i| i.clone()).collect::<Vec<_>>();
         report.upcoming.extend(status.upcoming.iter().map(|&i| (follow.key.clone(), i.clone())));
         if !status.new.is_empty() || !status.missing.is_empty() {
-            report.series.push(SeriesReport { key: follow.key.clone(), new: cloned(&status.new), missing: cloned(&status.missing) });
+            report.series.push(SeriesReport {
+                key: follow.key.clone(),
+                new: cloned(&status.new),
+                missing: cloned(&status.missing),
+                manga: false,
+                new_count: status.new.len(),
+                new_range: String::new(),
+            });
         }
     }
     report.following.sort_by(|a, b| crate::util::natural_cmp(&a.key.series.to_lowercase(), &b.key.series.to_lowercase()));
@@ -300,6 +423,112 @@ pub fn report(
         date(a).cmp(&date(b)).then(a.id.cmp(&b.id))
     });
     report
+}
+
+/// Manga chapter IDs are their number times 1000, plus this.
+const CHAPTER_ID_BASE: u64 = 1 << 50;
+
+/// Where the library is up to with a followed manga. Chapters are matched
+/// by number alone: a manga's tagged dates are when a chapter was
+/// downloaded, not when it came out. Chapters after the library's highest
+/// are new; gaps aren't counted, as manga are often read elsewhere for a
+/// while and only collected from some point on.
+fn manga_following(follow: &Follow, listed: &[MangaChapter], owned: &Owned, today: &str) -> Following {
+    let from_suwayomi = listed.iter().any(|c| c.source == SUWAYOMI);
+    let ended = matches!(follow.manga.status.as_str(), "Completed" | "Cancelled");
+    let chapters: Vec<ListedIssue> =
+        merge_chapters(listed, &follow.manga.cover).into_iter().filter(|c| c.store_date.as_deref().is_none_or(|d| d <= today)).collect();
+    let highest_owned = owned.keys().filter_map(|n| chapter_value(n)).max_by(f64::total_cmp);
+    let highest_listed = chapters.last().and_then(|c| chapter_value(&c.issue_number));
+    let new: Vec<ListedIssue> =
+        chapters.iter().filter(|c| chapter_value(&c.issue_number).is_some_and(|n| highest_owned.is_none_or(|owned| n > owned))).cloned().collect();
+    let note = match (highest_listed, highest_owned) {
+        // A finished series' old chapters may just be numbered differently.
+        (Some(listed), Some(owned)) if listed < owned && !from_suwayomi && !ended => {
+            Some(format!("MangaUpdates is behind: its newest is #{}", chapters.last().map(|c| c.issue_number.as_str()).unwrap_or_default()))
+        }
+        _ => None,
+    };
+    // Chapters are numbered one after another, so those from the one after
+    // the library's highest to the newest listed are new, fetched or not.
+    let (new_count, new_range) = match (new.first(), highest_listed) {
+        (Some(first), Some(last)) => {
+            let between = highest_owned.map_or(0.0, |owned| last.floor() - owned.floor()).max(0.0) as usize;
+            let from = match highest_owned {
+                Some(owned) if between > new.len() => format_chapter(owned.floor() + 1.0),
+                _ => first.issue_number.clone(),
+            };
+            let to = format_chapter(last);
+            let range = if from == to { format!("#{to}") } else { format!("#{from} to #{to}") };
+            (between.max(new.len()), range)
+        }
+        _ => (0, String::new()),
+    };
+    let newest_owned = highest_owned.map(|n| chapter_issue(&format_chapter(n), None, String::new(), None, &follow.manga.cover));
+    Following {
+        key: follow.key.clone(),
+        checked: follow.checked.is_some(),
+        // The library's own if it's ahead of every source.
+        newest_out: match (highest_listed, highest_owned) {
+            (Some(listed), Some(owned)) if listed < owned => newest_owned.clone(),
+            _ => chapters.last().cloned().or_else(|| newest_owned.clone()),
+        },
+        newest_owned,
+        new,
+        new_count,
+        new_range,
+        upcoming: Vec::new(),
+        missing: Vec::new(),
+        status: follow.manga.status.clone(),
+        manga: true,
+        note,
+    }
+}
+
+/// A manga's chapters from every source, one for each number, lowest
+/// first: the earliest date any source gives, a link to it in Suwayomi
+/// if it's there, and who released it.
+pub fn merge_chapters(chapters: &[MangaChapter], cover: &str) -> Vec<ListedIssue> {
+    let mut by_number: BTreeMap<String, Vec<&MangaChapter>> = BTreeMap::new();
+    for chapter in chapters.iter().filter(|c| chapter_value(&c.number).is_some()) {
+        by_number.entry(normalize_number(&chapter.number)).or_default().push(chapter);
+    }
+    let mut merged: Vec<ListedIssue> = by_number
+        .into_iter()
+        .map(|(number, found)| {
+            let released = found.iter().filter_map(|c| c.released.clone()).min();
+            let url = found.iter().find(|c| c.source == SUWAYOMI).or(found.first()).map(|c| c.url.clone()).unwrap_or_default();
+            let mut notes: Vec<&str> = found.iter().map(|c| c.note.as_str()).filter(|n| !n.is_empty()).collect();
+            notes.dedup();
+            let note = (!notes.is_empty()).then(|| notes.join(", "));
+            chapter_issue(&number, released, url, note, cover)
+        })
+        .collect();
+    merged.sort_by(|a, b| chapter_value(&a.issue_number).partial_cmp(&chapter_value(&b.issue_number)).unwrap_or(std::cmp::Ordering::Equal));
+    merged
+}
+
+/// A manga chapter as a listed issue, with the series' cover.
+fn chapter_issue(number: &str, released: Option<String>, url: String, note: Option<String>, cover: &str) -> ListedIssue {
+    ListedIssue {
+        id: CHAPTER_ID_BASE + chapter_value(number).map_or(0, |n| (n * 1000.0) as u64),
+        issue_number: number.to_owned(),
+        name: note,
+        cover_date: released.clone(),
+        store_date: released,
+        site_detail_url: url,
+        image: (!cover.is_empty()).then(|| Image { small_url: cover.to_owned() }),
+    }
+}
+
+/// A chapter number's value, if it's a number: "112.5" but not "Extra".
+pub fn chapter_value(number: &str) -> Option<f64> {
+    number.trim().trim_start_matches('#').parse::<f64>().ok().filter(|n| n.is_finite() && *n >= 0.0)
+}
+
+/// A chapter number as text: `875`, `112.5`.
+pub fn format_chapter(number: f64) -> String {
+    if number.fract() == 0.0 { format!("{number:.0}") } else { format!("{number}") }
 }
 
 /// Metron issue IDs are kept apart from ComicVine's by adding this.
@@ -397,7 +626,7 @@ mod tests {
             comic("/m/d.cbz", "Kingdom", None, "800", (2026, 11)),
         ];
         let robin = SeriesKey { series: "Robin".into() };
-        let found = suggestions(&comics, &roots, &HashSet::from([robin]), (2026, 6));
+        let found = suggestions(&comics, &roots, LibraryKind::Comic, &HashSet::from([robin]), (2026, 6));
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].key.label(), "Batgirl");
         assert_eq!((found[0].comics, found[0].latest), (3, (2026, 11)));
@@ -481,19 +710,19 @@ mod tests {
             cv_name: String::new(),
             checked: Some(1),
             metron: MetronSeries { id: Some(9), status: "Ongoing".into(), ..MetronSeries::default() },
+            manga: MangaSeries::default(),
         };
         let owned = HashMap::from([(key, owned(&[("25", Some((2027, 1)))]))]);
-        let r = report(
-            &[follow],
-            &HashMap::from([(7, comicvine.to_vec())]),
-            &HashMap::from([(9, metron.to_vec())]),
-            &owned,
-            "2026-12-05",
-        );
+        let listings = Listings {
+            comicvine: HashMap::from([(7, comicvine.to_vec())]),
+            metron: HashMap::from([(9, metron.to_vec())]),
+            manga: HashMap::new(),
+        };
+        let r = report(&[follow], &listings, &owned, &HashSet::new(), "2026-12-05");
         let following = &r.following[0];
-        assert_eq!(following.new, 1);
+        assert_eq!(following.new.len(), 1);
         assert_eq!(following.newest_out.as_ref().map(|i| i.issue_number.as_str()), Some("26"));
-        assert_eq!(following.next.as_ref().map(|i| i.issue_number.as_str()), Some("27"));
+        assert_eq!(following.upcoming.first().map(|i| i.issue_number.as_str()), Some("27"));
         assert_eq!(r.upcoming.len(), 1);
     }
 
@@ -523,6 +752,7 @@ mod tests {
             cv_name: String::new(),
             checked,
             metron: MetronSeries::default(),
+            manga: MangaSeries::default(),
         };
         let follows = [
             follow("A", Some(1), Some(1)),
@@ -536,7 +766,8 @@ mod tests {
             (3, vec![issue(31, "1", Some("2026-01-01"), None)]),
         ]);
         let owned = HashMap::from([(key("A"), owned(&[("1", None)])), (key("C"), owned(&[("1", None)]))]);
-        let r = report(&follows, &issues, &HashMap::new(), &owned, "2026-11-20");
+        let listings = Listings { comicvine: issues, ..Listings::default() };
+        let r = report(&follows, &listings, &owned, &HashSet::new(), "2026-11-20");
         let names: Vec<&str> = r.series.iter().map(|s| s.key.series.as_str()).collect();
         assert_eq!(names, ["B", "A"], "the newest release first");
         assert_eq!(r.new_count(), 2);
@@ -549,10 +780,115 @@ mod tests {
         let names: Vec<&str> = r.following.iter().map(|f| f.key.series.as_str()).collect();
         assert_eq!(names, ["A", "B", "C", "D"]);
         let a = &r.following[0];
-        assert_eq!((a.newest_owned.as_ref().map(|i| i.id), a.newest_out.as_ref().map(|i| i.id), a.new), (Some(12), Some(11), 1));
+        assert_eq!((a.newest_owned.as_ref().map(|i| i.id), a.newest_out.as_ref().map(|i| i.id), a.new.len()), (Some(12), Some(11), 1));
+        let b = &r.following[1];
+        let ids = |list: &[ListedIssue]| list.iter().map(|i| i.id).collect::<Vec<_>>();
+        assert_eq!((ids(&b.new), ids(&b.upcoming)), (vec![21], vec![22]), "every issue, not just a count");
         let c = &r.following[2];
-        assert_eq!((c.newest_owned.as_ref().map(|i| i.id), c.newest_out.as_ref().map(|i| i.id), c.new), (Some(31), Some(31), 0));
+        assert_eq!((c.newest_owned.as_ref().map(|i| i.id), c.newest_out.as_ref().map(|i| i.id), c.new.len()), (Some(31), Some(31), 0));
         assert!(!r.following[3].checked);
+    }
+
+    fn chapter(source: &str, number: &str, released: &str, note: &str) -> MangaChapter {
+        let url = if source == SUWAYOMI { "https://manga.example/manga/12" } else { "https://www.mangaupdates.com/series/x" };
+        MangaChapter { source: source.into(), number: number.into(), released: Some(released.into()), url: url.into(), note: note.into() }
+    }
+
+    fn manga_follow(name: &str) -> Follow {
+        Follow {
+            key: SeriesKey { series: name.into() },
+            cv_volume: None,
+            cv_name: String::new(),
+            checked: Some(1),
+            metron: MetronSeries::default(),
+            manga: MangaSeries { status: "Ongoing".into(), cover: "https://cover/x.jpg".into(), ..MangaSeries::default() },
+        }
+    }
+
+    #[test]
+    fn merges_chapters_from_every_source() {
+        let chapters = [
+            chapter(MANGAUPDATES, "1199", "2026-11-22", "Viz, MANGA Plus"),
+            chapter(MANGAUPDATES, "1200", "2026-11-29", "Viz, MANGA Plus"),
+            chapter(SUWAYOMI, "1200", "2026-11-30", "Weeb Central (EN)"),
+            chapter(MANGAUPDATES, "Omake 3", "2026-11-29", "X"),
+        ];
+        let merged = merge_chapters(&chapters, "https://cover/x.jpg");
+        let numbers: Vec<&str> = merged.iter().map(|c| c.issue_number.as_str()).collect();
+        assert_eq!(numbers, ["1199", "1200"], "one each, extras left out, lowest first");
+        let last = &merged[1];
+        assert_eq!(last.store_date.as_deref(), Some("2026-11-29"), "the earliest date");
+        assert!(last.site_detail_url.contains("manga.example"), "Suwayomi's link");
+        assert_eq!(last.name.as_deref(), Some("Viz, MANGA Plus, Weeb Central (EN)"));
+        assert_eq!(last.cover_url(), Some("https://cover/x.jpg"));
+    }
+
+    #[test]
+    fn new_chapters_are_those_after_the_highest_owned() {
+        let follow = manga_follow("One Piece");
+        // A gap (#1197 missing) isn't counted: only what's after #1198.
+        let owned = owned(&[("1196", Some((2026, 11))), ("1198", Some((2026, 11)))]);
+        let chapters: Vec<MangaChapter> =
+            ["1197", "1198", "1199", "1200"].iter().map(|n| chapter(MANGAUPDATES, n, "2026-11-01", "")).collect();
+        let following = manga_following(&follow, &chapters, &owned, "2026-12-05");
+        let new: Vec<&str> = following.new.iter().map(|c| c.issue_number.as_str()).collect();
+        assert_eq!(new, ["1199", "1200"]);
+        assert_eq!((following.new_count, following.new_range.as_str()), (2, "#1199 to #1200"));
+        assert!(following.missing.is_empty() && following.upcoming.is_empty());
+        assert_eq!((following.status.as_str(), following.manga, following.note.as_ref()), ("Ongoing", true, None));
+
+        // Through the report, as one series with two new chapters.
+        let key = follow.key.clone();
+        let listings = Listings { manga: HashMap::from([(key.series.clone(), chapters)]), ..Listings::default() };
+        let r = report(&[follow], &listings, &HashMap::from([(key.clone(), owned)]), &HashSet::from([key]), "2026-12-05");
+        assert_eq!((r.series.len(), r.new_count(), r.series[0].manga), (1, 2, true));
+    }
+
+    #[test]
+    fn counts_every_chapter_since_the_highest_owned() {
+        // Only the latest releases are fetched; the count goes by number.
+        let follow = manga_follow("Sakamoto Days");
+        let owned = owned(&[("28", None)]);
+        let chapters: Vec<MangaChapter> = (235..=284).map(|n| chapter(MANGAUPDATES, &n.to_string(), "2026-11-01", "")).collect();
+        let following = manga_following(&follow, &chapters, &owned, "2026-12-05");
+        assert_eq!(following.new.len(), 50);
+        assert_eq!((following.new_count, following.new_range.as_str()), (256, "#29 to #284"));
+
+        // A half chapter after the library's highest is one new chapter.
+        let owned = self::owned(&[("271", None)]);
+        let following = manga_following(&follow, &[chapter(MANGAUPDATES, "271.5", "2026-11-01", "")], &owned, "2026-12-05");
+        assert_eq!((following.new_count, following.new_range.as_str()), (1, "#271.5"));
+    }
+
+    #[test]
+    fn says_when_mangaupdates_is_behind_the_library() {
+        let follow = manga_follow("Kingdom");
+        let owned = owned(&[("875", None)]);
+        let chapters = [chapter(MANGAUPDATES, "832", "2025-11-10", "Sense-Scans")];
+        let following = manga_following(&follow, &chapters, &owned, "2026-12-05");
+        assert!(following.new.is_empty());
+        assert_eq!(following.note.as_deref(), Some("MangaUpdates is behind: its newest is #832"));
+        assert_eq!(following.newest_out.as_ref().map(|c| c.issue_number.as_str()), Some("875"), "the library's");
+
+        // Suwayomi listing the series too means nothing is missing.
+        // Not for a finished series, whose old chapters may be numbered differently.
+        let finished = Follow { manga: MangaSeries { status: "Completed".into(), ..follow.manga.clone() }, ..follow.clone() };
+        assert_eq!(manga_following(&finished, &chapters, &owned, "2026-12-05").note, None);
+
+        let chapters = [chapter(MANGAUPDATES, "832", "2025-11-10", ""), chapter(SUWAYOMI, "876", "2026-12-01", "")];
+        let following = manga_following(&follow, &chapters, &owned, "2026-12-05");
+        assert_eq!(following.note, None);
+        assert_eq!(following.new.iter().map(|c| c.issue_number.as_str()).collect::<Vec<_>>(), ["876"]);
+    }
+
+    #[test]
+    fn tells_manga_series_by_their_folders() {
+        let roots = [
+            Root { path: PathBuf::from("/c"), kind: LibraryKind::Comic },
+            Root { path: PathBuf::from("/m"), kind: LibraryKind::Manga },
+        ];
+        let comics = [comic("/m/k/1.cbz", "Kingdom", None, "1", (2026, 1)), comic("/c/b.cbz", "Batman", None, "1", (2026, 1))];
+        assert_eq!(manga_series(&comics, &roots), HashSet::from([SeriesKey { series: "Kingdom".into() }]));
     }
 
     #[test]
