@@ -11,7 +11,7 @@ use std::sync::mpsc::{Receiver, channel};
 
 use anyhow::{Result, bail};
 
-use super::Database;
+use super::{Database, metron_check};
 use super::pull_list::{
     Follow, MANGAUPDATES, MangaChapter, MangaSeries, MetronSeries, SUWAYOMI, SeriesKey, comicvine_issue_id, format_chapter,
 };
@@ -135,7 +135,7 @@ fn run(db_path: &Path, logins: &Logins, targets: &[Target], stop: &AtomicBool, s
             && let Err(e) = check_metron(client, &mut db, &target.follow, *volume)
         {
             let error = format!("{e:#}");
-            let stopped = ["rate limit", "username and password", "could not reach"].iter().any(|s| error.contains(s));
+            let stopped = metron_check::stops_lookups(&error);
             if stopped {
                 metron = None;
             }
@@ -394,10 +394,14 @@ const METRON_STATUS_REFRESH_SECS: i64 = 7 * 86_400;
 /// Metron issues are fetched from this long before today, so recent ones
 /// ComicVine hasn't listed yet are included as well as announced ones.
 const METRON_ISSUES_SINCE_DAYS: i64 = 183;
+/// At most this many announced issues of a series have their order cutoff
+/// and price fetched in one check; the rest wait for the next.
+const METRON_DETAILS_PER_SERIES: usize = 4;
 
 /// Brings what Metron says about a followed series up to date: which
 /// Metron series it is (matched by its ComicVine ID), its status (weekly),
-/// and its recent and announced issues.
+/// and its recent and announced issues, with the order cutoffs and prices
+/// of those announced.
 fn check_metron(client: &mut metron::Client, db: &mut Database, follow: &Follow, cv_volume: u64) -> Result<()> {
     let now = now_secs();
     let mut info = follow.metron.clone();
@@ -416,8 +420,49 @@ fn check_metron(client: &mut metron::Client, db: &mut Database, follow: &Follow,
     }
     if let Some(id) = info.id.filter(|&id| id != 0) {
         let since = (chrono::Local::now() - chrono::Duration::days(METRON_ISSUES_SINCE_DAYS)).format("%Y-%m-%d").to_string();
-        let issues = client.issues_since(id, &since)?;
+        let mut issues = client.issues_since(id, &since)?;
+        let stored = db.metron_issues()?.remove(&id).unwrap_or_default();
+        add_metron_details(client, &mut issues, &stored)?;
         db.save_metron_issues(id, &issues)?;
+    }
+    Ok(())
+}
+
+/// Fills in the order cutoffs and prices of announced issues: those stored
+/// if Metron's record hasn't changed since, or else fetched. An issue keeps
+/// its `modified` only once its details are in, so any left for the next
+/// check are fetched then.
+fn add_metron_details(client: &mut metron::Client, issues: &mut [metron::Issue], stored: &[metron::Issue]) -> Result<()> {
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let mut fetched = 0;
+    for issue in issues.iter_mut() {
+        let release = issue.store_date.as_deref().or(issue.cover_date.as_deref());
+        if release.is_some_and(|date| date < today.as_str()) {
+            // Out already: its order cutoff has passed.
+            issue.modified.clear();
+            continue;
+        }
+        if let Some(known) = stored.iter().find(|s| s.id == issue.id && !s.modified.is_empty() && s.modified == issue.modified) {
+            issue.foc_date = known.foc_date.clone();
+            issue.price = known.price.clone();
+            continue;
+        }
+        if fetched == METRON_DETAILS_PER_SERIES {
+            issue.modified.clear();
+            continue;
+        }
+        fetched += 1;
+        match client.issue(issue.id) {
+            Ok(detail) => {
+                issue.foc_date = detail.foc_date.clone();
+                issue.price = detail.price_label();
+            }
+            Err(e) if metron_check::stops_lookups(&format!("{e:#}")) => return Err(e),
+            Err(e) => {
+                eprintln!("Couldn't fetch Metron issue {}: {e:#}", issue.id);
+                issue.modified.clear();
+            }
+        }
     }
     Ok(())
 }

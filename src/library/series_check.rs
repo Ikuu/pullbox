@@ -2,9 +2,11 @@
 //!
 //! A single issue counts for its own number. A collected edition (a trade
 //! paperback, "Vol. 1" and the like) counts for the issues it collects:
-//! those the user entered for it, or else those its summary lists
-//! ("Collects Absolute Batman #1-6"). While a trade's contents are unknown,
-//! gaps in its series can only be "possibly missing".
+//! those the user entered for it, else those Metron says it reprints, else
+//! those its summary lists ("Collects Absolute Batman #1-6"). While a
+//! trade's contents are unknown, gaps in its series can only be "possibly
+//! missing". Where Metron says a series has ended, issues after the
+//! library's last are missing too.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
@@ -230,6 +232,8 @@ pub fn normalize_series(name: &str) -> String {
 pub enum Contents {
     /// Entered by the user.
     Entered(Issues),
+    /// The issues Metron says it reprints.
+    FromMetron(Issues),
     /// Read from the comic's summary.
     FromSummary(Issues),
     Unknown,
@@ -238,10 +242,40 @@ pub enum Contents {
 impl Contents {
     pub fn issues(&self) -> Option<&Issues> {
         match self {
-            Contents::Entered(issues) | Contents::FromSummary(issues) => Some(issues),
+            Contents::Entered(issues) | Contents::FromMetron(issues) | Contents::FromSummary(issues) => Some(issues),
             Contents::Unknown => None,
         }
     }
+}
+
+/// What Metron says about how a series ended.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SeriesEnd {
+    /// Its Metron series; 0 if Metron hadn't got it.
+    pub metron_series: u64,
+    /// "Ongoing", "Completed", "Cancelled" or "Hiatus"; empty if unknown.
+    pub status: String,
+    /// Its last whole issue number, if it's ended.
+    pub last_number: Option<u32>,
+    /// When it was looked up, in seconds since the Unix epoch.
+    pub checked: i64,
+}
+
+impl SeriesEnd {
+    /// The last issue of a finished series.
+    pub fn ended_at(&self) -> Option<u32> {
+        self.last_number.filter(|_| crate::metron::status_ended(&self.status))
+    }
+}
+
+/// What's been looked up on Metron for the check.
+#[derive(Clone, Debug, Default)]
+pub struct MetronFacts {
+    /// Which issues each trade collects ("1-6"), by path, and when that was
+    /// looked up. Empty if Metron hadn't got it.
+    pub collects: HashMap<PathBuf, (String, i64)>,
+    /// How each series ended, by its name normalised with [`normalize_series`].
+    pub ends: HashMap<String, SeriesEnd>,
 }
 
 #[derive(Debug)]
@@ -256,6 +290,13 @@ pub struct SeriesReport {
     pub comic_count: usize,
     /// Issues from #1 to the highest one owned that aren't in the library.
     pub missing: Issues,
+    /// Issues after the highest one owned, if Metron says the series has
+    /// ended after them.
+    pub missing_at_end: Issues,
+    /// Where Metron says it ended, if it has.
+    pub ended_at: Option<u32>,
+    /// What Metron says: "Completed", "Ongoing" and so on; empty if unknown.
+    pub status: String,
     /// Some trade's contents are unknown, so it may hold the missing issues.
     pub uncertain: bool,
     pub trades: Vec<Trade>,
@@ -269,7 +310,11 @@ pub struct SeriesReport {
 
 impl SeriesReport {
     pub fn has_findings(&self) -> bool {
-        !self.missing.is_empty() || self.uncertain || !self.duplicates.is_empty() || !self.overlaps.is_empty()
+        !self.missing.is_empty()
+            || !self.missing_at_end.is_empty()
+            || self.uncertain
+            || !self.duplicates.is_empty()
+            || !self.overlaps.is_empty()
     }
 }
 
@@ -295,8 +340,14 @@ pub fn trades_needing_summaries(comics: &[ComicRecord], entered: &HashMap<PathBu
 }
 
 /// Checks every series among `comics`. `entered` holds the contents the
-/// user gave for trades; `summaries` the summaries of the others.
-pub fn check(comics: &[ComicRecord], entered: &HashMap<PathBuf, String>, summaries: &HashMap<PathBuf, String>) -> Report {
+/// user gave for trades; `summaries` the summaries of the others; `metron`
+/// what Metron says about trades and series.
+pub fn check(
+    comics: &[ComicRecord],
+    entered: &HashMap<PathBuf, String>,
+    summaries: &HashMap<PathBuf, String>,
+    metron: &MetronFacts,
+) -> Report {
     let mut report = Report::default();
     let mut groups: BTreeMap<String, Vec<&ComicRecord>> = BTreeMap::new();
     for comic in comics {
@@ -307,7 +358,7 @@ pub fn check(comics: &[ComicRecord], entered: &HashMap<PathBuf, String>, summari
         }
     }
 
-    for comics in groups.into_values() {
+    for (name, comics) in groups {
         let mut singles: BTreeMap<u32, Vec<PathBuf>> = BTreeMap::new();
         let mut trades = Vec::new();
         for comic in &comics {
@@ -316,11 +367,15 @@ pub fn check(comics: &[ComicRecord], entered: &HashMap<PathBuf, String>, summari
                 Kind::Single(n) => singles.entry(n).or_default().push(comic.path.clone()),
                 Kind::Other => report.unnumbered += 1,
                 Kind::Trade => {
-                    let contents = match (manual.and_then(|m| parse_issue_list(m)), summaries.get(&comic.path)) {
-                        (Some(issues), _) => Contents::Entered(issues),
-                        (None, Some(summary)) => issues_from_summary(summary, &comic.meta.series)
-                            .map_or(Contents::Unknown, Contents::FromSummary),
-                        (None, None) => Contents::Unknown,
+                    let from_metron = metron.collects.get(&comic.path).and_then(|(issues, _)| parse_issue_list(issues));
+                    let from_summary =
+                        || summaries.get(&comic.path).and_then(|summary| issues_from_summary(summary, &comic.meta.series));
+                    let contents = if let Some(issues) = manual.and_then(|m| parse_issue_list(m)) {
+                        Contents::Entered(issues)
+                    } else if let Some(issues) = from_metron {
+                        Contents::FromMetron(issues)
+                    } else {
+                        from_summary().map_or(Contents::Unknown, Contents::FromSummary)
                     };
                     trades.push(Trade { path: comic.path.clone(), contents });
                 }
@@ -336,6 +391,12 @@ pub fn check(comics: &[ComicRecord], entered: &HashMap<PathBuf, String>, summari
         }
         let highest = owned.last().copied();
         let missing = (1..=highest.unwrap_or(0)).filter(|n| !owned.contains(n)).collect();
+        let end = metron.ends.get(&name);
+        let ended_at = end.and_then(SeriesEnd::ended_at);
+        let missing_at_end = match (highest, ended_at) {
+            (Some(highest), Some(last)) if last > highest && last - highest <= MAX_RANGE => (highest + 1..=last).collect(),
+            _ => Issues::new(),
+        };
 
         let mut overlaps = Vec::new();
         for (&n, paths) in &singles {
@@ -349,6 +410,9 @@ pub fn check(comics: &[ComicRecord], entered: &HashMap<PathBuf, String>, summari
             series: comics[0].meta.series.clone(),
             comic_count: comics.len(),
             missing,
+            missing_at_end,
+            ended_at,
+            status: end.map(|e| e.status.clone()).unwrap_or_default(),
             uncertain: trades.iter().any(|t| t.contents == Contents::Unknown),
             duplicates: singles.into_iter().filter(|(_, paths)| paths.len() > 1).collect(),
             trades,
@@ -474,11 +538,24 @@ mod tests {
     }
 
     fn check_one(comics: &[ComicRecord], entered: &[(&str, &str)], summaries: &[(&str, &str)]) -> SeriesReport {
+        check_with_metron(comics, entered, summaries, &MetronFacts::default())
+    }
+
+    fn check_with_metron(
+        comics: &[ComicRecord],
+        entered: &[(&str, &str)],
+        summaries: &[(&str, &str)],
+        metron: &MetronFacts,
+    ) -> SeriesReport {
         let entered = entered.iter().map(|(p, i)| (PathBuf::from(p), i.to_string())).collect();
         let summaries = summaries.iter().map(|(p, s)| (PathBuf::from(p), s.to_string())).collect();
-        let mut report = check(comics, &entered, &summaries);
+        let mut report = check(comics, &entered, &summaries, metron);
         assert_eq!(report.series.len(), 1);
         report.series.remove(0)
+    }
+
+    fn ended(status: &str, last: u32) -> SeriesEnd {
+        SeriesEnd { metron_series: 9, status: status.into(), last_number: Some(last), checked: 1 }
     }
 
     #[test]
@@ -530,6 +607,48 @@ mod tests {
         let report = check_one(&comics, &[("/v1", "1-8")], &[("/v1", "Collects Saga #1-6")]);
         assert!(report.missing.is_empty());
         assert_eq!(report.trades[0].contents, Contents::Entered(issues("1-8")));
+    }
+
+    #[test]
+    fn metron_contents_win_over_the_summary_but_not_the_users() {
+        let comics = vec![comic("/v1", "Saga", "", "Vol. 1", 160), comic("/9", "Saga", "9", "", 28)];
+        let metron = MetronFacts {
+            collects: HashMap::from([(PathBuf::from("/v1"), ("1-8".to_owned(), 1))]),
+            ..MetronFacts::default()
+        };
+        let report = check_with_metron(&comics, &[], &[("/v1", "Collects Saga #1-6")], &metron);
+        assert!(report.missing.is_empty());
+        assert_eq!(report.trades[0].contents, Contents::FromMetron(issues("1-8")));
+
+        let report = check_with_metron(&comics, &[("/v1", "1-7")], &[], &metron);
+        assert_eq!(report.trades[0].contents, Contents::Entered(issues("1-7")));
+
+        // Looked up, but Metron didn't know: the summary is used.
+        let unknown = MetronFacts {
+            collects: HashMap::from([(PathBuf::from("/v1"), (String::new(), 1))]),
+            ..MetronFacts::default()
+        };
+        let report = check_with_metron(&comics, &[], &[("/v1", "Collects Saga #1-6")], &unknown);
+        assert_eq!(report.trades[0].contents, Contents::FromSummary(issues("1-6")));
+    }
+
+    #[test]
+    fn issues_after_the_last_owned_are_missing_once_a_series_has_ended() {
+        let comics: Vec<_> = (1..=9).map(|n| comic(&format!("/{n}"), "Saga (2012)", &n.to_string(), "", 28)).collect();
+        let facts = |end: SeriesEnd| MetronFacts { ends: HashMap::from([("saga".to_owned(), end)]), ..MetronFacts::default() };
+
+        let report = check_with_metron(&comics, &[], &[], &facts(ended("Completed", 12)));
+        assert_eq!(format_issues(&report.missing_at_end), "#10–12");
+        assert_eq!(report.ended_at, Some(12));
+        assert!(report.has_findings());
+
+        let report = check_with_metron(&comics, &[], &[], &facts(ended("Ongoing", 12)));
+        assert!(report.missing_at_end.is_empty(), "an ongoing series may just have more to come");
+        assert_eq!(report.ended_at, None);
+
+        let report = check_with_metron(&comics, &[], &[], &facts(ended("Cancelled", 9)));
+        assert!(report.missing_at_end.is_empty() && !report.has_findings());
+        assert_eq!(report.ended_at, Some(9));
     }
 
     #[test]

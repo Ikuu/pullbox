@@ -44,7 +44,7 @@ pub use progress_bar::progress_bar;
 pub use pull_list_view::{PullListOutcome, PullListView};
 pub use quit_dialog::{QuitOutcome, show_quit_dialog};
 pub use selection::Selection;
-pub use series_check_dialog::{SeriesCheckDialog, SeriesCheckOutcome};
+pub use series_check_dialog::{MetronAccess, SeriesCheckDialog, SeriesCheckOutcome};
 pub use settings_dialog::{SettingsDialog, SettingsOutcome};
 pub use stats_dialog::StatsDialog;
 pub use story_arcs_dialog::{ArcsOutcome, StoryArcsDialog};

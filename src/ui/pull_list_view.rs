@@ -350,7 +350,7 @@ impl PullListView {
             section(ui, &format!("New issues ({})", new.len()));
             card_rows(ui, |ui| {
                 for (key, issue) in new {
-                    issue_card(ui, key, issue);
+                    issue_card(ui, key, issue, &self.today);
                 }
             });
         }
@@ -371,7 +371,7 @@ impl PullListView {
             section(ui, &format!("Coming soon ({})", report.upcoming.len()));
             card_rows(ui, |ui| {
                 for (key, issue) in &report.upcoming {
-                    issue_card(ui, key, issue);
+                    issue_card(ui, key, issue, &self.today);
                 }
             });
         }
@@ -677,20 +677,29 @@ fn card_rows(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     });
 }
 
-/// An issue as its cover, series and number, and release date. Clicking it
-/// opens its ComicVine page.
-fn issue_card(ui: &mut egui::Ui, key: &SeriesKey, issue: &ListedIssue) {
+/// An issue as its cover, series and number, release date, and (from
+/// Metron) its order cutoff while that's still to come, and price.
+/// Clicking it opens its ComicVine page.
+fn issue_card(ui: &mut egui::Ui, key: &SeriesKey, issue: &ListedIssue, today: &str) {
     let title = format!("{} #{}", key.label(), issue.issue_number);
     let date = match release(issue) {
         Some(date) => format!("Out {}", format_day(&date)),
         None => "Date not announced".to_owned(),
     };
     let name = issue.name.as_deref().map(str::trim).filter(|n| !n.is_empty());
-    let hover = match name {
+    let mut hover = match name {
         Some(name) => format!("{title}: {name}"),
         None => title.clone(),
     };
-    let card = Card { title, lines: vec![date], extra: name, placeholder: format!("#{}", issue.issue_number), hover };
+    let mut lines = vec![date];
+    if let Some(foc) = order_by(issue, today) {
+        lines.push(format!("Order by {}", format_day(foc)));
+        hover += &format!("\nFinal order cutoff {}: the last day to order it from a shop", format_day(foc));
+    }
+    if let Some(price) = &issue.price {
+        lines.push(price.clone());
+    }
+    let card = Card { title, lines, extra: name, placeholder: format!("#{}", issue.issue_number), hover };
     cover_card(ui, &card, issue.cover_url(), &issue.site_detail_url);
 }
 
@@ -729,7 +738,10 @@ struct Card<'a> {
 
 /// A cover with a title and lines under it. Clicking it opens `link`.
 fn cover_card(ui: &mut egui::Ui, card: &Card<'_>, cover: Option<&str>, link: &str) {
-    ui.allocate_ui_with_layout(vec2(ISSUE_COVER.x, ISSUE_COVER.y + 72.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+    // Room for the title and at least three lines.
+    let rows = (card.lines.len() + usize::from(card.extra.is_some())).max(3);
+    let height = ISSUE_COVER.y + 30.0 + 14.0 * rows as f32;
+    ui.allocate_ui_with_layout(vec2(ISSUE_COVER.x, height), egui::Layout::top_down(egui::Align::Min), |ui| {
         ui.set_width(ISSUE_COVER.x);
         let link = (!link.is_empty()).then_some(link);
         let sense = if link.is_some() { Sense::click() } else { Sense::hover() };
@@ -798,6 +810,11 @@ fn paint_cover(ui: &egui::Ui, rect: egui::Rect, image: Option<egui::Image>, plac
     }
 }
 
+/// An issue's final order cutoff, if it's still to come.
+fn order_by<'a>(issue: &'a ListedIssue, today: &str) -> Option<&'a str> {
+    issue.foc_date.as_deref().filter(|foc| *foc >= today)
+}
+
 /// When an issue goes on sale: its store date, else its cover date.
 fn release(issue: &ListedIssue) -> Option<String> {
     issue.store_date.clone().or(issue.cover_date.clone())
@@ -816,7 +833,10 @@ fn following_status(following: &Following, failed: bool, today: &str) -> (String
         return ("Not checked yet".to_owned(), None, Vec::new());
     }
     let dated = |issue: &ListedIssue| match release(issue).as_deref().map(format_day) {
-        Some(date) => format!("#{}, {date}", issue.issue_number),
+        Some(date) => match order_by(issue, today) {
+            Some(foc) => format!("#{}, {date} (order by {})", issue.issue_number, format_day(foc)),
+            None => format!("#{}, {date}", issue.issue_number),
+        },
         // A manga's chapters come out without being announced first.
         None if following.manga => format!("#{}", issue.issue_number),
         None => format!("#{}, date not announced", issue.issue_number),
@@ -932,6 +952,8 @@ mod tests {
             store_date: None,
             site_detail_url: String::new(),
             image: None,
+            foc_date: None,
+            price: None,
         };
         assert_eq!(numbers(&[issue("3")]), "#3");
         assert_eq!(numbers(&[issue("3"), issue("5"), issue("8")]), "#3, #5 and #8");
@@ -946,6 +968,8 @@ mod tests {
             store_date: Some(store.into()),
             site_detail_url: String::new(),
             image: None,
+            foc_date: None,
+            price: None,
         }
     }
 

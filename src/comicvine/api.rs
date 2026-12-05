@@ -126,6 +126,13 @@ pub struct ListedIssue {
     #[serde(default)]
     pub site_detail_url: String,
     pub image: Option<Image>,
+    /// `YYYY-MM-DD`: the final order cutoff for an announced issue, from
+    /// Metron. ComicVine doesn't have it.
+    #[serde(skip)]
+    pub foc_date: Option<String>,
+    /// E.g. "$4.99", from Metron likewise.
+    #[serde(skip)]
+    pub price: Option<String>,
 }
 
 impl ListedIssue {

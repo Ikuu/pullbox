@@ -55,7 +55,8 @@ impl Tab {
                 &["MainCharacterOrTeam"],
                 &["Locations"],
                 &["Web"],
-                &["ScanInformation", "CommunityRating"],
+                &["GTIN", "CommunityRating"],
+                &["ScanInformation"],
             ],
         }
     }

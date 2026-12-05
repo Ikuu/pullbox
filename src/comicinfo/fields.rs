@@ -105,6 +105,8 @@ pub const FIELDS: &[FieldDef] = &[
     field("CommunityRating", "Community Rating", Decimal),
     field("ScanInformation", "Scan Information", Text),
     field("Tags", "Tags", Text),
+    // ComicInfo 2.1, which ComicRack doesn't write: the barcode (ISBN or UPC).
+    field("GTIN", "Barcode (GTIN)", Text),
 ];
 
 /// Position of `name` in the canonical write order.

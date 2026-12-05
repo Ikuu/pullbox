@@ -518,6 +518,8 @@ fn chapter_issue(number: &str, released: Option<String>, url: String, note: Opti
         store_date: released,
         site_detail_url: url,
         image: (!cover.is_empty()).then(|| Image { small_url: cover.to_owned() }),
+        foc_date: None,
+        price: None,
     }
 }
 
@@ -536,10 +538,23 @@ const METRON_ID_BASE: u64 = 1 << 48;
 
 /// ComicVine's issues of a series, and Metron's of any number ComicVine
 /// doesn't have: ComicVine is often a few weeks behind with new issues.
+/// Metron's order cutoffs and prices go on ComicVine's issues too.
 pub fn merge_issues(comicvine: &[ListedIssue], metron: &[metron::Issue]) -> Vec<ListedIssue> {
+    let by_number: HashMap<String, &metron::Issue> =
+        metron.iter().filter(|i| !i.number.trim().is_empty()).map(|i| (normalize_number(&i.number), i)).collect();
+    let mut merged: Vec<ListedIssue> = comicvine
+        .iter()
+        .map(|issue| {
+            let mut issue = issue.clone();
+            if let Some(from) = by_number.get(&normalize_number(&issue.issue_number)) {
+                issue.foc_date = from.foc_date.clone();
+                issue.price = from.price.clone();
+            }
+            issue
+        })
+        .collect();
     let known: HashSet<String> = comicvine.iter().map(|i| normalize_number(&i.issue_number)).collect();
     let extra = metron.iter().filter(|i| !i.number.trim().is_empty() && !known.contains(&normalize_number(&i.number)));
-    let mut merged = comicvine.to_vec();
     merged.extend(extra.map(|i| ListedIssue {
         id: METRON_ID_BASE + i.id,
         issue_number: i.number.clone(),
@@ -548,6 +563,8 @@ pub fn merge_issues(comicvine: &[ListedIssue], metron: &[metron::Issue]) -> Vec<
         store_date: i.store_date.clone(),
         site_detail_url: String::new(),
         image: i.image.clone().map(|small_url| Image { small_url }),
+        foc_date: i.foc_date.clone(),
+        price: i.price.clone(),
     }));
     merged
 }
@@ -607,6 +624,8 @@ mod tests {
             store_date: store.map(Into::into),
             site_detail_url: String::new(),
             image: None,
+            foc_date: None,
+            price: None,
         }
     }
 
@@ -686,21 +705,26 @@ mod tests {
             cover_date: Some(cover.into()),
             store_date: store.map(Into::into),
             image: Some(format!("https://static.metron.cloud/{id}.jpg")),
+            ..metron::Issue::default()
         }
     }
 
     #[test]
     fn metron_fills_in_what_comicvine_lacks() {
         let comicvine = [issue(25, "25", Some("2027-01-01"), Some("2026-11-04"))];
-        let metron = [
+        let mut metron = [
             metron_issue(1, "025", "2027-01-01", Some("2026-11-04")),
             metron_issue(2, "26", "2027-02-01", Some("2026-12-02")),
             metron_issue(3, "27", "2027-03-01", Some("2027-01-06")),
         ];
+        metron[0].price = Some("$4.99".into());
+        metron[2].foc_date = Some("2026-12-08".into());
         let merged = merge_issues(&comicvine, &metron);
         let numbers: Vec<&str> = merged.iter().map(|i| i.issue_number.as_str()).collect();
         assert_eq!(numbers, ["25", "26", "27"], "#25 is ComicVine's, not twice");
         assert_eq!(merged[1].cover_url(), Some("https://static.metron.cloud/2.jpg"));
+        assert_eq!(merged[0].price.as_deref(), Some("$4.99"), "Metron's price on ComicVine's #25");
+        assert_eq!(merged[2].foc_date.as_deref(), Some("2026-12-08"));
 
         // Through the report: #26 is new, #27 is next.
         let key = SeriesKey { series: "Absolute Batman".into() };

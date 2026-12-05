@@ -8,6 +8,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::model::{ComicMeta, ComicRecord, LibraryKind, Root};
 use super::pull_list::{Follow, Listings, MangaChapter, MangaSeries, MetronSeries, SeriesKey};
+use super::series_check::SeriesEnd;
 use crate::archive::Format;
 use crate::bad_pages::{self, BadPage, Fingerprint, NewBadPage, PageFingerprint};
 use crate::comicvine::{Image, ListedIssue};
@@ -15,10 +16,10 @@ use crate::metron;
 
 /// Tables of extra facts about comics, keyed by path. Their rows follow a
 /// comic when it's renamed and go when it leaves the library.
-const COMIC_DATA_TABLES: [&str; 3] = ["collects", "original_sizes", "page_fingerprints"];
+const COMIC_DATA_TABLES: [&str; 4] = ["collects", "original_sizes", "metron_collects", "page_fingerprints"];
 
 /// Bump when the schema changes and add a step to `migrate`.
-const SCHEMA_VERSION: i32 = 12;
+const SCHEMA_VERSION: i32 = 13;
 
 pub struct Database {
     conn: Connection,
@@ -206,6 +207,30 @@ impl Database {
                  );",
             )?;
         }
+        if version < 13 && !self.has_column("metron_issues", "modified")? {
+            // More from Metron: announced issues' order cutoffs and prices
+            // (fetched again when Metron's record changes), which issues
+            // trades collect, and where finished series ended. A trade's
+            // `issues` and a series' `metron_series` are empty and 0 if
+            // Metron didn't have it.
+            self.conn.execute_batch(
+                "ALTER TABLE metron_issues ADD COLUMN foc_date TEXT;
+                 ALTER TABLE metron_issues ADD COLUMN price TEXT;
+                 ALTER TABLE metron_issues ADD COLUMN modified TEXT NOT NULL DEFAULT '';
+                 CREATE TABLE IF NOT EXISTS metron_collects (
+                     path    TEXT PRIMARY KEY,
+                     issues  TEXT NOT NULL,
+                     checked INTEGER NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS metron_series_ends (
+                     series        TEXT PRIMARY KEY,
+                     metron_series INTEGER NOT NULL,
+                     status        TEXT NOT NULL DEFAULT '',
+                     last_number   INTEGER,
+                     checked       INTEGER NOT NULL
+                 );",
+            )?;
+        }
         // Pages marked as bad, and every page's fingerprint, kept until its
         // comic changes, so finding bad pages again is quick. Created every
         // time rather than as a numbered step, as they're new tables only.
@@ -293,6 +318,52 @@ impl Database {
             self.conn
                 .execute("INSERT OR REPLACE INTO collects (path, issues) VALUES (?1, ?2)", [path, issues.trim()])?;
         }
+        Ok(())
+    }
+
+    /// Which issues each trade collects according to Metron ("1-6"), by
+    /// path, with when that was looked up. Empty if Metron hadn't got it.
+    pub fn metron_collects(&self) -> Result<HashMap<PathBuf, (String, i64)>> {
+        let mut stmt = self.conn.prepare("SELECT path, issues, checked FROM metron_collects")?;
+        let collects = stmt
+            .query_map([], |r| Ok((PathBuf::from(r.get::<_, String>(0)?), (r.get(1)?, r.get(2)?))))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(collects)
+    }
+
+    pub fn set_metron_collects(&self, path: &Path, issues: &str, checked: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO metron_collects (path, issues, checked) VALUES (?1, ?2, ?3)",
+            params![path_str(path)?, issues, checked],
+        )?;
+        Ok(())
+    }
+
+    /// What Metron says about how each series ended, by its normalised name.
+    pub fn metron_series_ends(&self) -> Result<HashMap<String, SeriesEnd>> {
+        let mut stmt = self.conn.prepare("SELECT series, metron_series, status, last_number, checked FROM metron_series_ends")?;
+        let ends = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    SeriesEnd {
+                        metron_series: r.get::<_, i64>(1)? as u64,
+                        status: r.get(2)?,
+                        last_number: r.get(3)?,
+                        checked: r.get(4)?,
+                    },
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(ends)
+    }
+
+    pub fn set_metron_series_end(&self, series: &str, end: &SeriesEnd) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO metron_series_ends (series, metron_series, status, last_number, checked)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![series, end.metron_series as i64, end.status, end.last_number, end.checked],
+        )?;
         Ok(())
     }
 
@@ -482,8 +553,9 @@ impl Database {
         tx.execute("DELETE FROM metron_issues WHERE metron_series = ?1", [series as i64])?;
         {
             let mut insert = tx.prepare(
-                "INSERT OR REPLACE INTO metron_issues (id, metron_series, number, cover_date, store_date, image_url)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT OR REPLACE INTO metron_issues
+                     (id, metron_series, number, cover_date, store_date, image_url, foc_date, price, modified)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             )?;
             for i in issues {
                 insert.execute(params![
@@ -492,7 +564,10 @@ impl Database {
                     i.number,
                     i.cover_date,
                     i.store_date,
-                    i.image.as_deref().unwrap_or_default()
+                    i.image.as_deref().unwrap_or_default(),
+                    i.foc_date,
+                    i.price,
+                    i.modified
                 ])?;
             }
         }
@@ -502,8 +577,9 @@ impl Database {
 
     /// The stored issues of each Metron series.
     pub fn metron_issues(&self) -> Result<HashMap<u64, Vec<metron::Issue>>> {
-        let mut stmt =
-            self.conn.prepare("SELECT metron_series, id, number, cover_date, store_date, image_url FROM metron_issues")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT metron_series, id, number, cover_date, store_date, image_url, foc_date, price, modified FROM metron_issues",
+        )?;
         let mut issues: HashMap<u64, Vec<metron::Issue>> = HashMap::new();
         let rows = stmt.query_map([], |r| {
             Ok((
@@ -514,6 +590,9 @@ impl Database {
                     cover_date: r.get(3)?,
                     store_date: r.get(4)?,
                     image: Some(r.get::<_, String>(5)?).filter(|url| !url.is_empty()),
+                    foc_date: r.get(6)?,
+                    price: r.get(7)?,
+                    modified: r.get(8)?,
                 },
             ))
         })?;
@@ -542,6 +621,8 @@ impl Database {
                     store_date: r.get(5)?,
                     site_detail_url: r.get(6)?,
                     image: Some(r.get::<_, String>(7)?).filter(|url| !url.is_empty()).map(|small_url| Image { small_url }),
+                    foc_date: None,
+                    price: None,
                 },
             ))
         })?;
@@ -857,6 +938,8 @@ mod tests {
             store_date: None,
             site_detail_url: "https://comicvine.gamespot.com/x/4000-1/".into(),
             image: Some(Image { small_url: "https://comicvine.gamespot.com/a/uploads/scale_small/1.jpg".into() }),
+            foc_date: None,
+            price: None,
         };
         db.save_pull_issues(160861, std::slice::from_ref(&issue), 1000).unwrap();
 
@@ -869,7 +952,15 @@ mod tests {
 
         let metron = MetronSeries { id: Some(9), status: "Completed".into(), series_type: "Limited Series".into(), checked: Some(7) };
         db.set_follow_metron(&batgirl, &metron).unwrap();
-        let issue = metron::Issue { id: 3, number: "6".into(), cover_date: Some("2027-01-01".into()), store_date: None, image: None };
+        let issue = metron::Issue {
+            id: 3,
+            number: "6".into(),
+            cover_date: Some("2027-01-01".into()),
+            foc_date: Some("2026-12-07".into()),
+            price: Some("$4.99".into()),
+            modified: "2026-11-01T00:00:00Z".into(),
+            ..metron::Issue::default()
+        };
         db.save_metron_issues(9, std::slice::from_ref(&issue)).unwrap();
         assert_eq!(db.follows().unwrap()[0].metron, metron);
         assert_eq!(db.metron_issues().unwrap()[&9], [issue]);
@@ -878,6 +969,23 @@ mod tests {
         assert!(db.metron_issues().unwrap().is_empty(), "Metron's issues go too");
         assert_eq!(db.follows().unwrap().len(), 1);
         assert!(db.pull_issues().unwrap().is_empty(), "its issues go too");
+    }
+
+    #[test]
+    fn keeps_what_metron_said_about_trades_and_series() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("library.db")).unwrap();
+        let (cbr, cbz) = (Path::new("/lib/v1.cbr"), Path::new("/lib/v1.cbz"));
+        db.set_metron_collects(cbr, "#1–6", 5).unwrap();
+        db.move_comic_data(cbr, cbz).unwrap();
+        assert_eq!(db.metron_collects().unwrap(), HashMap::from([(cbz.to_path_buf(), ("#1–6".to_owned(), 5))]));
+
+        let end = SeriesEnd { metron_series: 9, status: "Completed".into(), last_number: Some(12), checked: 7 };
+        db.set_metron_series_end("saga", &end).unwrap();
+        db.set_metron_series_end("unknown", &SeriesEnd { checked: 7, ..SeriesEnd::default() }).unwrap();
+        let ends = db.metron_series_ends().unwrap();
+        assert_eq!(ends["saga"], end);
+        assert_eq!(ends["unknown"].metron_series, 0);
     }
 
     #[test]

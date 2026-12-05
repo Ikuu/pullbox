@@ -6,7 +6,10 @@ use std::path::{Path, PathBuf};
 use super::Selection;
 use crate::archive::Format;
 use crate::icons;
-use crate::library::{ComicRecord, Root, kind_of};
+use crate::library::{ComicRecord, LibraryKind, Root, kind_of};
+
+/// What Add Details from Metron does.
+pub const METRON_DETAILS_HOVER: &str = "Fill in the age rating, imprint, genre, format, barcode and issue count from Metron, where they're empty. Works for comics already looked up on ComicVine";
 
 /// Something the user asked to do with comics.
 pub enum ComicAction {
@@ -18,6 +21,8 @@ pub enum ComicAction {
     EditPages(PathBuf),
     /// Look up on ComicVine, or AniList for manga.
     LookUp(Vec<PathBuf>),
+    /// Fill in the fields Metron has and ComicVine doesn't.
+    AddMetronDetails(Vec<PathBuf>),
     /// Show the comic in its folder, e.g. from Recently Added or a search.
     ShowInLibrary(PathBuf),
     OpenInFileManager(PathBuf),
@@ -90,9 +95,17 @@ impl ComicView<'_> {
         if ui.add(icons::button("document-edit", "", &edit_label).shortcut_text("Ctrl+I")).clicked() {
             return Some(ComicAction::EditInfo(self.selected()));
         }
-        let source = kind_of(self.roots, &comic.path).lookup_source();
-        if ui.add(icons::button("globe", "", &format!("Look Up on {source}…"))).clicked() {
+        let kind = kind_of(self.roots, &comic.path);
+        if ui.add(icons::button("globe", "", &format!("Look Up on {}…", kind.lookup_source()))).clicked() {
             return Some(ComicAction::LookUp(self.selected()));
+        }
+        if kind == LibraryKind::Comic
+            && ui
+                .add(icons::button("globe", "", "Add Details from Metron"))
+                .on_hover_text(METRON_DETAILS_HOVER)
+                .clicked()
+        {
+            return Some(ComicAction::AddMetronDetails(self.selected()));
         }
         let one = count == 1;
         let cbz = comic.format == Format::Cbz;

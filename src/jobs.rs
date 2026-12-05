@@ -19,6 +19,7 @@ pub enum JobKind {
     EditPages,
     FixArchives,
     RemoveBadPages,
+    MetronDetails,
 }
 
 impl JobKind {
@@ -30,6 +31,7 @@ impl JobKind {
             JobKind::EditPages => "Saving pages",
             JobKind::FixArchives => "Fixing archives",
             JobKind::RemoveBadPages => "Removing bad pages",
+            JobKind::MetronDetails => "Adding details from Metron",
         }
     }
 }
