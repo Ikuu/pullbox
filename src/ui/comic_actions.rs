@@ -8,8 +8,9 @@ use crate::archive::Format;
 use crate::icons;
 use crate::library::{ComicRecord, LibraryKind, Root, kind_of};
 
-/// What Add Details from Metron does.
-pub const METRON_DETAILS_HOVER: &str = "Fill in the age rating, imprint, genre, format, barcode and issue count from Metron, where they're empty. Works for comics already looked up on ComicVine";
+/// The menu item that fills empty fields from Metron, and what it does.
+pub const METRON_DETAILS_LABEL: &str = "Fill Empty Fields from Metron…";
+pub const METRON_DETAILS_HOVER: &str = "Fill in fields ComicVine doesn't have — age rating, imprint, genre, format, barcode, and the issue count of a finished series — from Metron, where they're empty. Shows what would change before anything is written.\n\nWorks for comics already looked up on ComicVine. Takes a few seconds a comic: Metron allows 20 requests a minute.";
 
 /// Something the user asked to do with comics.
 pub enum ComicAction {
@@ -101,7 +102,7 @@ impl ComicView<'_> {
         }
         if kind == LibraryKind::Comic
             && ui
-                .add(icons::button("globe", "", "Add Details from Metron"))
+                .add(icons::button("tag-new", "", METRON_DETAILS_LABEL))
                 .on_hover_text(METRON_DETAILS_HOVER)
                 .clicked()
         {

@@ -1,6 +1,5 @@
 //! Top-level application state and window layout.
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -13,21 +12,19 @@ use crate::comicvine::Lookup;
 use crate::convert::{self, CompressOptions, Rewrite};
 use crate::jobs::{self, JobEvent, JobHandle, JobKind, JobReport};
 use crate::library::scanner::{self, ScanEvent, ScanHandle, ScanReport};
-use crate::library::metron_check::{self, Found};
 use crate::library::series_check::{self, MetronFacts};
 use crate::library::{ComicRecord, Database, LibraryKind, Root, kind_of, pull_list, stats};
 use crate::ui::{
     ALREADY_COMPRESSED, AboutDialog, AddFolderDialog, AddFolderOutcome, AniListDialog, AniListTarget, BadPagesDialog, BadPagesOutcome, ComicAction, ComicGrid, ComicTable, ComicVineDialog, ComicVineTarget, ComicView, CompressDialog, CompressOutcome,
     DetailsPane, EditorOutcome, ErrorsDialog, FieldValues, FolderTree, HealthDialog, HealthOutcome, InfoEditor, PageEditor,
-    MetronAccess, PageEditorOutcome, PullListOutcome, PullListView, QuitOutcome, Scope, ScrapeOutcome,
+    MetronAccess, MetronFillDialog, MetronFillOutcome, PageEditorOutcome, PullListOutcome, PullListView, QuitOutcome, Scope, ScrapeOutcome,
     ArcsOutcome, Selection, SeriesCheckDialog, SeriesCheckOutcome, SettingsDialog, SettingsOutcome, StatsDialog,
     StoryArcsDialog, ToastKind, Toasts,
     TreeAction, comic_grid, progress_bar,
     show_quit_dialog, widgets,
 };
 use crate::icons::{self, Tone};
-use crate::metron;
-use crate::ui::comic_actions::METRON_DETAILS_HOVER;
+use crate::ui::comic_actions::{METRON_DETAILS_HOVER, METRON_DETAILS_LABEL};
 use crate::settings::{Settings, ViewMode};
 use crate::theme;
 use crate::thumbnails::Thumbnails;
@@ -65,6 +62,7 @@ pub struct PullboxApp {
     editor: Option<InfoEditor>,
     comicvine_dialog: Option<ComicVineDialog>,
     anilist_dialog: Option<AniListDialog>,
+    metron_fill: Option<MetronFillDialog>,
     /// The ComicVine or AniList dialog was opened from the editor and fills
     /// its form instead of saving.
     lookup_fills_editor: bool,
@@ -150,6 +148,7 @@ impl PullboxApp {
             editor: None,
             comicvine_dialog: None,
             anilist_dialog: None,
+            metron_fill: None,
             lookup_fills_editor: false,
             settings_dialog: None,
             compress_dialog: None,
@@ -506,10 +505,11 @@ impl PullboxApp {
         self.lookup_fills_editor = true;
     }
 
-    /// Fills in the fields Metron has and ComicVine doesn't (age rating,
-    /// imprint and so on) where they're empty, in the background. Comics are
-    /// matched by the ComicVine (or Metron) ID they were tagged with.
-    fn add_metron_details(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
+    /// Looks comics up on Metron and shows what it would fill in that
+    /// ComicVine doesn't have (age rating, imprint and so on), to accept or
+    /// not. Comics are matched by the ComicVine (or Metron) ID they were
+    /// tagged with.
+    fn open_metron_fill(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
         if self.job_running() || paths.is_empty() {
             return;
         }
@@ -526,24 +526,19 @@ impl PullboxApp {
         if targets.is_empty() {
             return;
         }
+        self.metron_fill = Some(MetronFillDialog::new(targets, (user, password), ctx));
+    }
 
-        let client = RefCell::new(metron::Client::new(&user, &password));
-        let series_cache: RefCell<HashMap<u64, metron::Series>> = RefCell::default();
-        // Once Metron can't be used, the rest fail straight away.
-        let stopped: RefCell<Option<String>> = RefCell::default();
-        let work = move |path: &Path| {
-            if let Some(error) = stopped.borrow().as_ref() {
-                anyhow::bail!("{error}");
+    fn show_metron_fill(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = &mut self.metron_fill else { return };
+        match dialog.show(ctx) {
+            Some(MetronFillOutcome::Apply(edits)) => {
+                self.metron_fill = None;
+                self.save_info(ctx, edits);
             }
-            let result = add_metron_details_to(&mut client.borrow_mut(), &mut series_cache.borrow_mut(), path);
-            if let Err(e) = &result
-                && metron_check::stops_lookups(&format!("{e:#}"))
-            {
-                *stopped.borrow_mut() = Some(format!("{e:#}"));
-            }
-            result
-        };
-        self.start_job(ctx, JobKind::MetronDetails, targets, work);
+            Some(MetronFillOutcome::Cancel) => self.metron_fill = None,
+            None => {}
+        }
     }
 
     /// The API key, or `None` after asking the user to enter one.
@@ -888,6 +883,7 @@ impl PullboxApp {
             || self.compress_dialog.is_some()
             || self.comicvine_dialog.is_some()
             || self.anilist_dialog.is_some()
+            || self.metron_fill.is_some()
             || self.settings_dialog.is_some()
             || self.about.is_some()
             || self.add_folder.is_some()
@@ -1159,7 +1155,7 @@ impl PullboxApp {
             ComicAction::CompressAvif(paths) => self.open_compress_dialog(paths),
             ComicAction::EditPages(path) => self.open_page_editor(ctx, &path, false),
             ComicAction::LookUp(paths) => self.open_lookup(ctx, paths),
-            ComicAction::AddMetronDetails(paths) => self.add_metron_details(ctx, paths),
+            ComicAction::AddMetronDetails(paths) => self.open_metron_fill(ctx, paths),
             ComicAction::ShowInLibrary(path) => self.show_comic(&path),
             ComicAction::OpenInFileManager(dir) => self.open_dir(&dir),
         }
@@ -1244,7 +1240,7 @@ impl PullboxApp {
             return Some(ComicAction::LookUp(selected()));
         }
         let metron = ui
-            .add_enabled(enabled, icons::button("globe", "", "Add Details from Metron"))
+            .add_enabled(enabled, icons::button("tag-new", "", METRON_DETAILS_LABEL))
             .on_hover_text(METRON_DETAILS_HOVER)
             .on_disabled_hover_text(disabled_reason);
         if metron.clicked() {
@@ -1662,6 +1658,7 @@ impl eframe::App for PullboxApp {
         self.show_editor(&ctx);
         self.show_compress_dialog(&ctx);
         self.show_lookup_dialogs(&ctx);
+        self.show_metron_fill(&ctx);
         self.show_settings_dialog(&ctx);
         self.show_errors_dialog(&ctx);
         self.show_series_check(&ctx);
@@ -1712,43 +1709,6 @@ fn scan_errors(report: ScanReport) -> Vec<(PathBuf, String)> {
     let mut errors = report.errors;
     errors.extend(report.unavailable.into_iter().map(|root| (root, missing.to_owned())));
     errors
-}
-
-/// Fills in a comic's empty fields from Metron. `series` keeps the series
-/// already fetched, as many comics are often in the same one.
-fn add_metron_details_to(
-    client: &mut metron::Client,
-    series: &mut HashMap<u64, metron::Series>,
-    path: &Path,
-) -> Result<ComicRecord> {
-    let mut info = archive::read_comic_info(path)?;
-    let id = match metron_check::find_issue(client, &info)? {
-        Found::Issue { id, .. } => id,
-        Found::NotOnMetron => anyhow::bail!("Metron hasn't got this issue"),
-        Found::Untagged => anyhow::bail!("not matched to an issue yet: look it up on ComicVine first"),
-    };
-    let detail = client.issue(id)?;
-    // The series is only needed for its issue count.
-    let in_series = if info.get("Count").is_none() {
-        match series.entry(detail.series.id) {
-            std::collections::hash_map::Entry::Occupied(found) => Some(found.into_mut()),
-            std::collections::hash_map::Entry::Vacant(slot) => Some(slot.insert(client.series(detail.series.id)?)),
-        }
-    } else {
-        None
-    };
-    let empty = |info: &crate::comicinfo::ComicInfo, name: &str| info.get(name).is_none_or(|v| v == "Unknown");
-    let mut changed = false;
-    for (name, value) in metron::comicinfo_values(&detail, in_series.as_deref()) {
-        if empty(&info, name) {
-            info.set(name, &value);
-            changed = true;
-        }
-    }
-    if changed {
-        archive::write_comic_info(path, &info)?;
-    }
-    ComicRecord::load(path)
 }
 
 fn describe_job(kind: JobKind, report: &JobReport) -> String {
