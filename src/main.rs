@@ -7,6 +7,7 @@ mod convert;
 mod icons;
 mod jobs;
 mod library;
+mod metron;
 mod settings;
 mod theme;
 mod thumbnails;

@@ -26,6 +26,12 @@ A desktop app for managing, tagging and compressing CBZ/CBR comic libraries.
   links to its ComicVine page. The series you follow are shown as covers:
   your newest issue, or the newest one out if you don't have it yet. It checks again when opened if the last check
   was over 12 hours ago, or on **Check Now**. Needs a ComicVine API key.
+  ComicVine rarely lists issues before they're out and doesn't say when a
+  series has ended, so a series with nothing new for three months is marked
+  as one that may have ended. With a free [Metron](https://metron.cloud)
+  account (Settings), the pull list also shows whether each series is
+  ongoing, completed, cancelled or on hiatus, and issues announced before
+  ComicVine lists them.
 - **Library stats**: total size, space saved by compression, untagged
   comics, and size by format, series and publisher, for the whole library
   (File menu) or one folder (right-click it). Savings are only known for comics

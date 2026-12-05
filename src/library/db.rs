@@ -7,16 +7,17 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::model::{ComicMeta, ComicRecord, LibraryKind, Root};
-use super::pull_list::{Follow, SeriesKey};
+use super::pull_list::{Follow, MetronSeries, SeriesKey};
 use crate::archive::Format;
 use crate::comicvine::{Image, ListedIssue};
+use crate::metron;
 
 /// Tables of extra facts about comics, keyed by path. Their rows follow a
 /// comic when it's renamed and go when it leaves the library.
 const COMIC_DATA_TABLES: [&str; 2] = ["collects", "original_sizes"];
 
 /// Bump when the schema changes and add a step to `migrate`.
-const SCHEMA_VERSION: i32 = 10;
+const SCHEMA_VERSION: i32 = 11;
 
 pub struct Database {
     conn: Connection,
@@ -163,6 +164,24 @@ impl Database {
                  UPDATE follows SET checked = NULL;",
             )?;
         }
+        if version < 11 && !self.has_column("follows", "metron_series")? {
+            // What Metron says about followed series, and their issues.
+            self.conn.execute_batch(
+                "ALTER TABLE follows ADD COLUMN metron_series INTEGER;
+                 ALTER TABLE follows ADD COLUMN metron_status TEXT NOT NULL DEFAULT '';
+                 ALTER TABLE follows ADD COLUMN metron_type TEXT NOT NULL DEFAULT '';
+                 ALTER TABLE follows ADD COLUMN metron_checked INTEGER;
+                 CREATE TABLE IF NOT EXISTS metron_issues (
+                     id            INTEGER PRIMARY KEY,
+                     metron_series INTEGER NOT NULL,
+                     number        TEXT NOT NULL,
+                     cover_date    TEXT,
+                     store_date    TEXT,
+                     image_url     TEXT NOT NULL DEFAULT ''
+                 );
+                 CREATE INDEX IF NOT EXISTS metron_issues_series ON metron_issues (metron_series);",
+            )?;
+        }
         // Never lower the version: a newer build may have upgraded the database.
         if version < SCHEMA_VERSION {
             self.conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -251,7 +270,8 @@ impl Database {
     // ----- pull list -----
 
     pub fn follows(&self) -> Result<Vec<Follow>> {
-        let mut stmt = self.conn.prepare("SELECT series, cv_volume, cv_name, checked FROM follows ORDER BY series")?;
+        let mut stmt = self.conn.prepare("SELECT series, cv_volume, cv_name, checked, metron_series, metron_status, metron_type, metron_checked
+             FROM follows ORDER BY series")?;
         let follows = stmt
             .query_map([], |r| {
                 Ok(Follow {
@@ -259,6 +279,12 @@ impl Database {
                     cv_volume: r.get::<_, Option<i64>>(1)?.map(|id| id as u64),
                     cv_name: r.get(2)?,
                     checked: r.get(3)?,
+                    metron: MetronSeries {
+                        id: r.get::<_, Option<i64>>(4)?.map(|id| id as u64),
+                        status: r.get(5)?,
+                        series_type: r.get(6)?,
+                        checked: r.get(7)?,
+                    },
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -279,6 +305,10 @@ impl Database {
         // Issues of series no longer followed aren't needed.
         self.conn
             .execute("DELETE FROM pull_issues WHERE cv_volume NOT IN (SELECT cv_volume FROM follows WHERE cv_volume IS NOT NULL)", [])?;
+        self.conn.execute(
+            "DELETE FROM metron_issues WHERE metron_series NOT IN (SELECT metron_series FROM follows WHERE metron_series IS NOT NULL)",
+            [],
+        )?;
         Ok(())
     }
 
@@ -317,6 +347,64 @@ impl Database {
         tx.execute("UPDATE follows SET checked = ?2 WHERE cv_volume = ?1", params![cv_volume as i64, now])?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Records what Metron says about a followed series, at `now`.
+    pub fn set_follow_metron(&self, key: &SeriesKey, metron: &MetronSeries) -> Result<()> {
+        self.conn.execute(
+            "UPDATE follows SET metron_series = ?2, metron_status = ?3, metron_type = ?4, metron_checked = ?5
+             WHERE series = ?1",
+            params![key.series, metron.id.map(|id| id as i64), metron.status, metron.series_type, metron.checked],
+        )?;
+        Ok(())
+    }
+
+    /// Replaces the issues stored for a Metron series.
+    pub fn save_metron_issues(&mut self, series: u64, issues: &[metron::Issue]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM metron_issues WHERE metron_series = ?1", [series as i64])?;
+        {
+            let mut insert = tx.prepare(
+                "INSERT OR REPLACE INTO metron_issues (id, metron_series, number, cover_date, store_date, image_url)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for i in issues {
+                insert.execute(params![
+                    i.id as i64,
+                    series as i64,
+                    i.number,
+                    i.cover_date,
+                    i.store_date,
+                    i.image.as_deref().unwrap_or_default()
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The stored issues of each Metron series.
+    pub fn metron_issues(&self) -> Result<HashMap<u64, Vec<metron::Issue>>> {
+        let mut stmt =
+            self.conn.prepare("SELECT metron_series, id, number, cover_date, store_date, image_url FROM metron_issues")?;
+        let mut issues: HashMap<u64, Vec<metron::Issue>> = HashMap::new();
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)? as u64,
+                metron::Issue {
+                    id: r.get::<_, i64>(1)? as u64,
+                    number: r.get(2)?,
+                    cover_date: r.get(3)?,
+                    store_date: r.get(4)?,
+                    image: Some(r.get::<_, String>(5)?).filter(|url| !url.is_empty()),
+                },
+            ))
+        })?;
+        for row in rows {
+            let (series, issue) = row?;
+            issues.entry(series).or_default().push(issue);
+        }
+        Ok(issues)
     }
 
     /// The stored issues of each ComicVine series, newest first.
@@ -563,7 +651,15 @@ mod tests {
         assert_eq!(follows[1].key, robin);
         assert_eq!(db.pull_issues().unwrap()[&160861], [issue]);
 
+        let metron = MetronSeries { id: Some(9), status: "Completed".into(), series_type: "Limited Series".into(), checked: Some(7) };
+        db.set_follow_metron(&batgirl, &metron).unwrap();
+        let issue = metron::Issue { id: 3, number: "6".into(), cover_date: Some("2027-01-01".into()), store_date: None, image: None };
+        db.save_metron_issues(9, std::slice::from_ref(&issue)).unwrap();
+        assert_eq!(db.follows().unwrap()[0].metron, metron);
+        assert_eq!(db.metron_issues().unwrap()[&9], [issue]);
+
         db.unfollow(&batgirl).unwrap();
+        assert!(db.metron_issues().unwrap().is_empty(), "Metron's issues go too");
         assert_eq!(db.follows().unwrap().len(), 1);
         assert!(db.pull_issues().unwrap().is_empty(), "its issues go too");
     }

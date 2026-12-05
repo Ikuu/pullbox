@@ -10,6 +10,7 @@ use egui::{RichText, Sense, Vec2, vec2};
 use super::widgets::{loading, paint_badge, search_field, section, window_header};
 use crate::comicvine::ListedIssue;
 use crate::library::pull_check::{self, CheckEvent, CheckHandle, Target};
+use crate::metron;
 use crate::library::pull_list::{self, Follow, Following, Owned, Report, SeriesKey, Suggestion};
 use crate::library::{ComicRecord, Database, Root};
 use crate::theme;
@@ -44,6 +45,7 @@ struct Choosing {
 pub struct PullListDialog {
     db_path: PathBuf,
     api_key: String,
+    metron_login: Option<(String, String)>,
     ignored_publishers: Vec<String>,
     comics: Vec<ComicRecord>,
     /// Every series in comic folders, recent ones first.
@@ -53,6 +55,9 @@ pub struct PullListDialog {
     by_series: HashMap<SeriesKey, Vec<usize>>,
     follows: Vec<Follow>,
     issues: HashMap<u64, Vec<ListedIssue>>,
+    metron_issues: HashMap<u64, Vec<metron::Issue>>,
+    /// The last thing that went wrong with Metron in a check.
+    metron_error: Option<String>,
     report: Report,
     today: String,
     check: Option<CheckHandle>,
@@ -70,6 +75,7 @@ impl PullListDialog {
         comics: Vec<ComicRecord>,
         roots: &[Root],
         api_key: String,
+        metron_login: Option<(String, String)>,
         ignored_publishers: Vec<String>,
         ctx: &egui::Context,
     ) -> anyhow::Result<Self> {
@@ -87,6 +93,7 @@ impl PullListDialog {
         let mut dialog = Self {
             db_path,
             api_key,
+            metron_login,
             ignored_publishers,
             owned: pull_list::owned_issues(&comics),
             by_series: comics_by_series(&comics),
@@ -94,6 +101,8 @@ impl PullListDialog {
             series,
             follows: Vec::new(),
             issues: HashMap::new(),
+            metron_issues: HashMap::new(),
+            metron_error: None,
             report: Report::default(),
             today: today(),
             check: None,
@@ -109,7 +118,9 @@ impl PullListDialog {
             let picked = dialog.series.iter().take(split).map(|s| s.key.clone()).collect();
             dialog.choosing = Some(Choosing { picked, filter: String::new() });
         } else {
-            let stale = dialog.follows.iter().any(|f| f.checked.is_none_or(|t| now_secs() - t > STALE_AFTER_SECS));
+            let stale = dialog.follows.iter().any(|f| f.checked.is_none_or(|t| now_secs() - t > STALE_AFTER_SECS))
+                // A Metron account was added since the last check.
+                || dialog.metron_login.is_some() && dialog.follows.iter().any(|f| f.metron.checked.is_none());
             if stale && !dialog.api_key.is_empty() {
                 dialog.start_check(ctx, false);
             }
@@ -118,8 +129,9 @@ impl PullListDialog {
     }
 
     /// After the API key was changed in Settings.
-    pub fn set_api_key(&mut self, api_key: String) {
+    pub fn set_logins(&mut self, api_key: String, metron_login: Option<(String, String)>) {
         self.api_key = api_key;
+        self.metron_login = metron_login;
     }
 
     /// After the library changed, e.g. a scan found new issues.
@@ -133,7 +145,8 @@ impl PullListDialog {
     fn reload(&mut self, db: &Database) -> anyhow::Result<()> {
         self.follows = db.follows()?;
         self.issues = db.pull_issues()?;
-        self.report = pull_list::report(&self.follows, &self.issues, &self.owned, &self.today);
+        self.metron_issues = db.metron_issues()?;
+        self.report = pull_list::report(&self.follows, &self.issues, &self.metron_issues, &self.owned, &self.today);
         Ok(())
     }
 
@@ -154,10 +167,12 @@ impl PullListDialog {
         }
         self.failures.clear();
         self.error = None;
+        self.metron_error = None;
         let ctx = ctx.clone();
         self.check = Some(pull_check::spawn(
             self.db_path.clone(),
             self.api_key.clone(),
+            self.metron_login.clone(),
             self.ignored_publishers.clone(),
             targets,
             move || ctx.request_repaint(),
@@ -181,6 +196,10 @@ impl PullListDialog {
                 CheckEvent::Progress { done, total, current } => {
                     self.progress = Some((done, total, current));
                     changed = true;
+                }
+                CheckEvent::MetronFailed { error, stopped } => {
+                    let note = if stopped { " Skipped Metron for the rest of this check." } else { "" };
+                    self.metron_error = Some(format!("{error}.{note}"));
                 }
                 CheckEvent::Failed { key, error } => {
                     self.failures.insert(key, error);
@@ -268,6 +287,9 @@ impl PullListDialog {
                     outcome = Some(PullListOutcome::OpenSettings);
                 }
             });
+        }
+        if let Some(error) = &self.metron_error {
+            ui.colored_label(theme::palette().neutral, format!("Metron: {error}"));
         }
         if let Some(error) = &self.error {
             ui.colored_label(ui.visuals().error_fg_color, format!("The check stopped: {error}"));
@@ -369,7 +391,7 @@ impl PullListDialog {
         let newest_comic = self.newest_comic(following);
         let missing_newest = following.newest_out.as_ref().filter(|out| following.newest_owned.as_ref().is_none_or(|o| o.id != out.id));
         let failed = self.failures.contains_key(&following.key);
-        let (headline, color, detail) = following_status(following, failed);
+        let (headline, color, details) = following_status(following, failed, &self.today);
 
         let mut outcome = None;
         ui.allocate_ui_with_layout(vec2(CARD_COVER.x, CARD_COVER.y + 64.0), egui::Layout::top_down(egui::Align::Min), |ui| {
@@ -412,7 +434,7 @@ impl PullListDialog {
                 Some(color) => ui.label(headline.color(color)),
                 None => ui.label(headline.weak()),
             };
-            if let Some(detail) = detail {
+            for detail in details {
                 ui.add(egui::Label::new(RichText::new(detail).small().weak()).truncate());
             }
 
@@ -594,29 +616,60 @@ fn issue_row(ui: &mut egui::Ui, series: Option<&SeriesKey>, issue: &ListedIssue)
 }
 
 /// Where the library is up to with a followed series: a headline, its
-/// colour if it needs attention, and the newest issue out.
-fn following_status(following: &Following, failed: bool) -> (String, Option<egui::Color32>, Option<String>) {
+/// colour if it needs attention, and lines of detail: the newest issue out,
+/// the next one announced, or how long it's been since the last.
+fn following_status(following: &Following, failed: bool, today: &str) -> (String, Option<egui::Color32>, Vec<String>) {
     let palette = theme::palette();
     if failed {
-        return ("Couldn't be checked".to_owned(), Some(palette.negative), None);
+        return ("Couldn't be checked".to_owned(), Some(palette.negative), Vec::new());
     }
     if !following.checked {
-        return ("Not checked yet".to_owned(), None, None);
+        return ("Not checked yet".to_owned(), None, Vec::new());
     }
+    let release = |issue: &ListedIssue| issue.store_date.clone().or(issue.cover_date.clone());
+    let numbered = |issue: &ListedIssue| match release(issue).as_deref().map(format_day) {
+        Some(date) => format!("#{}, {date}", issue.issue_number),
+        None => format!("#{}", issue.issue_number),
+    };
+    let next = following.next.as_ref().map(|issue| format!("Next: {}", numbered(issue)));
+    let ended = matches!(following.metron.status.as_str(), "Completed" | "Cancelled");
+
     let Some(newest) = &following.newest_out else {
-        return ("Nothing out yet".to_owned(), None, None);
+        return ("Nothing out yet".to_owned(), None, next.into_iter().collect());
     };
-    let date = newest.store_date.as_deref().or(newest.cover_date.as_deref()).map(format_day);
-    let detail = match date {
-        Some(date) => format!("#{}, {date}", newest.issue_number),
-        None => format!("#{}", newest.issue_number),
+    let (headline, color) = match (following.new, &following.newest_owned) {
+        (0, _) if ended => (following.metron.status.clone(), None),
+        (0, _) if following.metron.status == "Hiatus" => ("On hiatus".to_owned(), None),
+        (0, Some(_)) => ("Up to date".to_owned(), Some(palette.positive)),
+        (0, None) => ("None of its recent issues".to_owned(), None),
+        (1, _) => ("1 new issue".to_owned(), Some(palette.neutral)),
+        (n, _) => (format!("{n} new issues"), Some(palette.neutral)),
     };
-    match (following.new, &following.newest_owned) {
-        (0, Some(_)) => ("Up to date".to_owned(), Some(palette.positive), Some(detail)),
-        (0, None) => ("None of its recent issues".to_owned(), None, Some(format!("Newest {detail}"))),
-        (1, _) => ("1 new issue".to_owned(), Some(palette.neutral), Some(detail)),
-        (n, _) => (format!("{n} new issues"), Some(palette.neutral), Some(format!("Up to {detail}"))),
+
+    let mut details = vec![numbered(newest)];
+    if let Some(next) = next {
+        details.push(next);
+    } else if !ended && release(newest).is_some_and(|date| overdue(&date, today)) {
+        // Nothing announced, and longer than a monthly series takes.
+        let since = release(newest).and_then(|date| {
+            let mut parts = date.split('-');
+            Some(format_month(parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+        });
+        details.push(format!("Nothing new since {}", since.unwrap_or_default()));
+        if following.metron.status.is_empty() {
+            details.push("May have ended".to_owned());
+        }
     }
+    (headline, color, details)
+}
+
+/// Series this long without a new issue may have ended.
+const OVERDUE_DAYS: i64 = 90;
+
+/// Whether `date` (`YYYY-MM-DD`) is more than `OVERDUE_DAYS` before `today`.
+fn overdue(date: &str, today: &str) -> bool {
+    let parse = |d: &str| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok();
+    parse(date).zip(parse(today)).is_some_and(|(date, today)| (today - date).num_days() > OVERDUE_DAYS)
 }
 
 /// The comics in each series, as indices into `comics`.
@@ -675,6 +728,53 @@ mod tests {
         };
         assert_eq!(numbers(&[issue("3")]), "#3");
         assert_eq!(numbers(&[issue("3"), issue("5"), issue("8")]), "#3, #5 and #8");
+    }
+
+    fn listed(number: &str, store: &str) -> ListedIssue {
+        ListedIssue {
+            id: number.parse().unwrap(),
+            issue_number: number.into(),
+            name: None,
+            cover_date: Some(store.into()),
+            store_date: Some(store.into()),
+            site_detail_url: String::new(),
+            image: None,
+        }
+    }
+
+    fn following(newest: &str, status: &str, next: Option<ListedIssue>) -> Following {
+        Following {
+            key: SeriesKey { series: "X".into() },
+            checked: true,
+            newest_owned: Some(listed("5", newest)),
+            newest_out: Some(listed("5", newest)),
+            next,
+            new: 0,
+            metron: pull_list::MetronSeries { status: status.into(), ..Default::default() },
+        }
+    }
+
+    #[test]
+    fn describes_where_a_series_is_up_to() {
+        let today = "2026-12-05";
+        let (headline, _, details) = following_status(&following("2026-11-04", "", None), false, today);
+        assert_eq!((headline.as_str(), details.len()), ("Up to date", 1));
+
+        let next = Some(listed("6", "2026-12-30"));
+        let (_, _, details) = following_status(&following("2026-11-04", "Ongoing", next), false, today);
+        assert!(details[1].starts_with("Next: #6"), "{details:?}");
+
+        // Months without an issue: without Metron, it may have ended.
+        let (_, _, details) = following_status(&following("2026-07-01", "", None), false, today);
+        assert!(details[1].starts_with("Nothing new since"), "{details:?}");
+        assert_eq!(details[2], "May have ended");
+        let (_, _, details) = following_status(&following("2026-07-01", "Ongoing", None), false, today);
+        assert_eq!(details.len(), 2, "Metron says it's still going: {details:?}");
+
+        let (headline, color, details) = following_status(&following("2026-07-01", "Completed", None), false, today);
+        assert_eq!((headline.as_str(), color, details.len()), ("Completed", None, 1));
+        let (headline, ..) = following_status(&following("2026-07-01", "Hiatus", None), false, today);
+        assert_eq!(headline, "On hiatus");
     }
 
     #[test]

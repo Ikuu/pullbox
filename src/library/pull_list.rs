@@ -4,7 +4,8 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{ComicRecord, LibraryKind, Root, kind_of};
-use crate::comicvine::{ListedIssue, normalize_number};
+use crate::comicvine::{Image, ListedIssue, normalize_number};
+use crate::metron;
 
 /// A series in the library, by its name as tagged.
 ///
@@ -35,6 +36,21 @@ pub struct Follow {
     pub cv_volume: Option<u64>,
     pub cv_name: String,
     /// When its issues were last fetched, in seconds since the Unix epoch.
+    pub checked: Option<i64>,
+    pub metron: MetronSeries,
+}
+
+/// What Metron says about a followed series.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MetronSeries {
+    /// Its Metron series: `Some(0)` if Metron doesn't have it, `None` if
+    /// that isn't known yet.
+    pub id: Option<u64>,
+    /// "Ongoing", "Completed", "Cancelled" or "Hiatus"; empty if unknown.
+    pub status: String,
+    /// E.g. "Ongoing Series" or "Limited Series".
+    pub series_type: String,
+    /// When the above was last looked up, in seconds since the Unix epoch.
     pub checked: Option<i64>,
 }
 
@@ -208,11 +224,15 @@ pub struct Report {
 pub struct Following {
     pub key: SeriesKey,
     pub checked: bool,
-    /// The newest issue on ComicVine that the library has.
+    /// The newest issue on ComicVine (or Metron) that the library has.
     pub newest_owned: Option<ListedIssue>,
-    /// The newest issue on ComicVine that's out.
+    /// The newest issue that's out.
     pub newest_out: Option<ListedIssue>,
+    /// The next issue announced, if any.
+    pub next: Option<ListedIssue>,
     pub new: usize,
+    /// What Metron says about it, if anything.
+    pub metron: MetronSeries,
 }
 
 impl Report {
@@ -224,16 +244,21 @@ impl Report {
 pub fn report(
     follows: &[Follow],
     issues: &HashMap<u64, Vec<ListedIssue>>,
+    metron_issues: &HashMap<u64, Vec<metron::Issue>>,
     owned: &HashMap<SeriesKey, Owned>,
     today: &str,
 ) -> Report {
     let none = Owned::new();
     let mut report = Report::default();
     for follow in follows {
-        let listed = follow.cv_volume.filter(|_| follow.checked.is_some()).and_then(|v| issues.get(&v));
+        let from_comicvine = follow.cv_volume.filter(|_| follow.checked.is_some()).and_then(|v| issues.get(&v));
+        let from_metron = follow.metron.id.filter(|&id| id != 0).and_then(|id| metron_issues.get(&id));
+        let merged = merge_issues(from_comicvine.map(Vec::as_slice).unwrap_or_default(), from_metron.map(Vec::as_slice).unwrap_or_default());
+        let listed = (from_comicvine.is_some() || from_metron.is_some()).then_some(&merged);
         let series_owned = owned.get(&follow.key).unwrap_or(&none);
         let release = |i: &&ListedIssue| i.store_date.clone().or(i.cover_date.clone());
-        let all = listed.map(Vec::as_slice).unwrap_or_default();
+        let all = merged.as_slice();
+        let series_status = status(all, series_owned, today);
         report.following.push(Following {
             key: follow.key.clone(),
             checked: follow.checked.is_some(),
@@ -243,7 +268,9 @@ pub fn report(
                 .filter(|i| release(i).is_some_and(|date| date.as_str() <= today))
                 .max_by_key(|i| (i.cover_date.clone(), i.id))
                 .cloned(),
-            new: status(all, series_owned, today).new.len(),
+            next: series_status.upcoming.first().map(|&i| i.clone()),
+            new: series_status.new.len(),
+            metron: follow.metron.clone(),
         });
         let Some(listed) = listed else {
             if follow.checked.is_none() {
@@ -273,6 +300,27 @@ pub fn report(
         date(a).cmp(&date(b)).then(a.id.cmp(&b.id))
     });
     report
+}
+
+/// Metron issue IDs are kept apart from ComicVine's by adding this.
+const METRON_ID_BASE: u64 = 1 << 48;
+
+/// ComicVine's issues of a series, and Metron's of any number ComicVine
+/// doesn't have: ComicVine is often a few weeks behind with new issues.
+pub fn merge_issues(comicvine: &[ListedIssue], metron: &[metron::Issue]) -> Vec<ListedIssue> {
+    let known: HashSet<String> = comicvine.iter().map(|i| normalize_number(&i.issue_number)).collect();
+    let extra = metron.iter().filter(|i| !i.number.trim().is_empty() && !known.contains(&normalize_number(&i.number)));
+    let mut merged = comicvine.to_vec();
+    merged.extend(extra.map(|i| ListedIssue {
+        id: METRON_ID_BASE + i.id,
+        issue_number: i.number.clone(),
+        name: None,
+        cover_date: i.cover_date.clone(),
+        store_date: i.store_date.clone(),
+        site_detail_url: String::new(),
+        image: i.image.clone().map(|small_url| Image { small_url }),
+    }));
+    merged
 }
 
 /// The ComicVine issue ID a tagged comic was matched to, from its Notes
@@ -402,6 +450,53 @@ mod tests {
         assert!(is_owned(&issues[0], &self::owned(&[("3", None)])));
     }
 
+    fn metron_issue(id: u64, number: &str, cover: &str, store: Option<&str>) -> metron::Issue {
+        metron::Issue {
+            id,
+            number: number.into(),
+            cover_date: Some(cover.into()),
+            store_date: store.map(Into::into),
+            image: Some(format!("https://static.metron.cloud/{id}.jpg")),
+        }
+    }
+
+    #[test]
+    fn metron_fills_in_what_comicvine_lacks() {
+        let comicvine = [issue(25, "25", Some("2027-01-01"), Some("2026-11-04"))];
+        let metron = [
+            metron_issue(1, "025", "2027-01-01", Some("2026-11-04")),
+            metron_issue(2, "26", "2027-02-01", Some("2026-12-02")),
+            metron_issue(3, "27", "2027-03-01", Some("2027-01-06")),
+        ];
+        let merged = merge_issues(&comicvine, &metron);
+        let numbers: Vec<&str> = merged.iter().map(|i| i.issue_number.as_str()).collect();
+        assert_eq!(numbers, ["25", "26", "27"], "#25 is ComicVine's, not twice");
+        assert_eq!(merged[1].cover_url(), Some("https://static.metron.cloud/2.jpg"));
+
+        // Through the report: #26 is new, #27 is next.
+        let key = SeriesKey { series: "Absolute Batman".into() };
+        let follow = Follow {
+            key: key.clone(),
+            cv_volume: Some(7),
+            cv_name: String::new(),
+            checked: Some(1),
+            metron: MetronSeries { id: Some(9), status: "Ongoing".into(), ..MetronSeries::default() },
+        };
+        let owned = HashMap::from([(key, owned(&[("25", Some((2027, 1)))]))]);
+        let r = report(
+            &[follow],
+            &HashMap::from([(7, comicvine.to_vec())]),
+            &HashMap::from([(9, metron.to_vec())]),
+            &owned,
+            "2026-12-05",
+        );
+        let following = &r.following[0];
+        assert_eq!(following.new, 1);
+        assert_eq!(following.newest_out.as_ref().map(|i| i.issue_number.as_str()), Some("26"));
+        assert_eq!(following.next.as_ref().map(|i| i.issue_number.as_str()), Some("27"));
+        assert_eq!(r.upcoming.len(), 1);
+    }
+
     #[test]
     fn matches_comics_to_issues() {
         let six = issue(6, "6", Some("2026-12-01"), Some("2026-10-21"));
@@ -427,6 +522,7 @@ mod tests {
             cv_volume: cv,
             cv_name: String::new(),
             checked,
+            metron: MetronSeries::default(),
         };
         let follows = [
             follow("A", Some(1), Some(1)),
@@ -440,7 +536,7 @@ mod tests {
             (3, vec![issue(31, "1", Some("2026-01-01"), None)]),
         ]);
         let owned = HashMap::from([(key("A"), owned(&[("1", None)])), (key("C"), owned(&[("1", None)]))]);
-        let r = report(&follows, &issues, &owned, "2026-11-20");
+        let r = report(&follows, &issues, &HashMap::new(), &owned, "2026-11-20");
         let names: Vec<&str> = r.series.iter().map(|s| s.key.series.as_str()).collect();
         assert_eq!(names, ["B", "A"], "the newest release first");
         assert_eq!(r.new_count(), 2);

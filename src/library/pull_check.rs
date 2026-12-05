@@ -11,9 +11,10 @@ use std::sync::mpsc::{Receiver, channel};
 use anyhow::{Result, bail};
 
 use super::Database;
-use super::pull_list::{Follow, SeriesKey, comicvine_issue_id};
+use super::pull_list::{Follow, MetronSeries, SeriesKey, comicvine_issue_id};
 use crate::archive;
 use crate::comicvine::{Client, normalize_name};
+use crate::metron;
 use crate::util::now_secs;
 
 /// A followed series to check.
@@ -31,6 +32,9 @@ pub enum CheckEvent {
     Progress { done: usize, total: usize, current: String },
     /// One series couldn't be checked; the others carry on.
     Failed { key: SeriesKey, error: String },
+    /// Something went wrong with Metron. ComicVine's part of the check
+    /// carries on, without Metron if `stopped`.
+    MetronFailed { error: String, stopped: bool },
     /// Every series was checked, or `error` stopped the check part way.
     Finished { error: Option<String> },
 }
@@ -56,6 +60,7 @@ impl Drop for CheckHandle {
 pub fn spawn(
     db_path: PathBuf,
     api_key: String,
+    metron_login: Option<(String, String)>,
     ignored_publishers: Vec<String>,
     targets: Vec<Target>,
     notify: impl Fn() + Send + 'static,
@@ -68,7 +73,8 @@ pub fn spawn(
             let _ = tx.send(event);
             notify();
         };
-        let error = run(&db_path, api_key, &ignored_publishers, &targets, &stopped, &send).err();
+        let metron = metron_login.map(|(user, password)| metron::Client::new(&user, &password));
+        let error = run(&db_path, api_key, metron, &ignored_publishers, &targets, &stopped, &send).err();
         send(CheckEvent::Finished { error: error.map(|e| format!("{e:#}")) });
     });
     CheckHandle { events, stop }
@@ -77,6 +83,7 @@ pub fn spawn(
 fn run(
     db_path: &Path,
     api_key: String,
+    mut metron: Option<metron::Client>,
     ignored: &[String],
     targets: &[Target],
     stop: &AtomicBool,
@@ -93,7 +100,7 @@ fn run(
         }
         let key = &target.follow.key;
         send(CheckEvent::Progress { done: i, total: targets.len(), current: key.label() });
-        let result = (|| -> Result<()> {
+        let result = (|| -> Result<u64> {
             let volume = match target.follow.cv_volume {
                 Some(id) => id,
                 None => {
@@ -106,8 +113,18 @@ fn run(
                 let issues = client.latest_issues(volume)?;
                 db.save_pull_issues(volume, &issues, now_secs())?;
             }
-            Ok(())
+            Ok(volume)
         })();
+        if let (Ok(volume), Some(client)) = (&result, metron.as_mut())
+            && let Err(e) = check_metron(client, &mut db, &target.follow, *volume)
+        {
+            let error = format!("{e:#}");
+            let stopped = ["rate limit", "username and password", "could not reach"].iter().any(|s| error.contains(s));
+            if stopped {
+                metron = None;
+            }
+            send(CheckEvent::MetronFailed { error, stopped });
+        }
         if let Err(e) = result {
             let error = format!("{e:#}");
             // No point trying the rest.
@@ -118,6 +135,39 @@ fn run(
         }
     }
     send(CheckEvent::Progress { done: targets.len(), total: targets.len(), current: String::new() });
+    Ok(())
+}
+
+/// Metron's status for a series is looked up again after this long.
+const METRON_STATUS_REFRESH_SECS: i64 = 7 * 86_400;
+/// Metron issues are fetched from this long before today, so recent ones
+/// ComicVine hasn't listed yet are included as well as announced ones.
+const METRON_ISSUES_SINCE_DAYS: i64 = 183;
+
+/// Brings what Metron says about a followed series up to date: which
+/// Metron series it is (matched by its ComicVine ID), its status (weekly),
+/// and its recent and announced issues.
+fn check_metron(client: &mut metron::Client, db: &mut Database, follow: &Follow, cv_volume: u64) -> Result<()> {
+    let now = now_secs();
+    let mut info = follow.metron.clone();
+    if info.checked.is_none_or(|checked| now - checked > METRON_STATUS_REFRESH_SECS) {
+        let id = match info.id {
+            Some(id) if id != 0 => id,
+            _ => client.series_for_comicvine(cv_volume)?.unwrap_or(0),
+        };
+        info = if id == 0 {
+            MetronSeries { id: Some(0), checked: Some(now), ..MetronSeries::default() }
+        } else {
+            let series = client.series(id)?;
+            MetronSeries { id: Some(id), status: series.status, series_type: series.series_type, checked: Some(now) }
+        };
+        db.set_follow_metron(&follow.key, &info)?;
+    }
+    if let Some(id) = info.id.filter(|&id| id != 0) {
+        let since = (chrono::Local::now() - chrono::Duration::days(METRON_ISSUES_SINCE_DAYS)).format("%Y-%m-%d").to_string();
+        let issues = client.issues_since(id, &since)?;
+        db.save_metron_issues(id, &issues)?;
+    }
     Ok(())
 }
 

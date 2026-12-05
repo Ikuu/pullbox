@@ -15,6 +15,10 @@ pub struct Settings {
     /// Publishers whose series ComicVine lookups hide, e.g. foreign-language
     /// reprints.
     pub comicvine_ignored_publishers: Vec<String>,
+    /// An optional Metron account, for the pull list's series status and
+    /// announced issues.
+    pub metron_username: String,
+    pub metron_password: String,
     /// The view the comic pane opens in.
     pub default_view: ViewMode,
     /// How far back "Recently Added" looks.
@@ -30,6 +34,8 @@ impl Default for Settings {
         Self {
             comicvine_api_key: String::new(),
             comicvine_ignored_publishers: Vec::new(),
+            metron_username: String::new(),
+            metron_password: String::new(),
             default_view: ViewMode::default(),
             recent_days: 30,
             show_details: true,
@@ -56,6 +62,12 @@ impl ViewMode {
 }
 
 impl Settings {
+    /// The Metron username and password, if both are set.
+    pub fn metron_login(&self) -> Option<(String, String)> {
+        let username = self.metron_username.trim();
+        (!username.is_empty() && !self.metron_password.is_empty()).then(|| (username.to_owned(), self.metron_password.clone()))
+    }
+
     /// Loads settings, falling back to defaults if the file is missing or invalid.
     pub fn load() -> Self {
         let Some(path) = settings_path() else { return Self::default() };
@@ -79,7 +91,7 @@ impl Settings {
 }
 
 /// Writes `contents` to a file only the current user can read: it holds the
-/// ComicVine API key.
+/// ComicVine API key and Metron password.
 fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);

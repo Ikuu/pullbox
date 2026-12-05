@@ -189,7 +189,7 @@ impl PullboxApp {
             0
         } else {
             let owned = pull_list::owned_issues(&self.comics);
-            pull_list::report(&follows, &self.db.pull_issues()?, &owned, &today()).new_count()
+            pull_list::report(&follows, &self.db.pull_issues()?, &self.db.metron_issues()?, &owned, &today()).new_count()
         };
         self.tree.set_pull_count(count);
         Ok(())
@@ -520,7 +520,7 @@ impl PullboxApp {
                 let recent_changed = settings.recent_days != self.settings.recent_days;
                 self.settings = settings;
                 if let Some(pull_list) = &mut self.pull_list {
-                    pull_list.set_api_key(self.settings.comicvine_api_key.clone());
+                    pull_list.set_logins(self.settings.comicvine_api_key.clone(), self.settings.metron_login());
                 }
                 let saved = self.settings.save();
                 self.report_error(saved);
@@ -633,6 +633,7 @@ impl PullboxApp {
             self.comics.clone(),
             &self.roots,
             self.settings.comicvine_api_key.clone(),
+            self.settings.metron_login(),
             self.settings.comicvine_ignored_publishers.clone(),
             ctx,
         );
