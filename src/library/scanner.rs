@@ -4,6 +4,7 @@
 //! unchanged library are close to instant. Hidden files and folders are
 //! skipped, which also keeps half-written temporary files out of the library.
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -27,6 +28,8 @@ pub enum ScanEvent {
 pub struct ScanReport {
     pub updated: usize,
     pub removed: usize,
+    /// New comics in library folders scanned before, put on the To Tidy list.
+    pub to_tidy: usize,
     pub errors: Vec<(PathBuf, String)>,
     /// Library folders that couldn't be read (e.g. an unmounted drive). Their
     /// comics are kept in the library until the folder is back.
@@ -70,19 +73,29 @@ fn scan(db_path: &Path, roots: &[PathBuf], send: &(dyn Fn(ScanEvent) + Sync)) ->
     let mut report = ScanReport::default();
     let mut changed = Vec::new();
     let mut removed = Vec::new();
+    // Comics not in the library before. Those in a library folder that's
+    // been scanned before are new; the rest were there when it was added.
+    let mut new = HashSet::new();
+    let scanned_roots = db.scanned_roots()?;
 
     for root in roots {
         if std::fs::read_dir(root).is_err() {
             report.unavailable.push(root.clone());
             continue;
         }
+        let seen_before = scanned_roots.iter().any(|r| root.starts_with(r));
         let mut known = db.stamps_under(root)?;
         let found = find_comics(root);
         for candidate in found.comics {
-            let unchanged = known.remove(&candidate.path) == Some((candidate.size, candidate.modified));
-            if !unchanged {
-                changed.push(candidate);
+            match known.remove(&candidate.path) {
+                Some(stamp) if stamp == (candidate.size, candidate.modified) => continue,
+                Some(_) => {}
+                None if seen_before => {
+                    new.insert(candidate.path.clone());
+                }
+                None => {}
             }
+            changed.push(candidate);
         }
         // Whatever is left in `known` no longer exists on disk, unless it's
         // in a folder that couldn't be read.
@@ -118,8 +131,14 @@ fn scan(db_path: &Path, roots: &[PathBuf], send: &(dyn Fn(ScanEvent) + Sync)) ->
     }
 
     db.apply_changes(&records, &removed)?;
+    let to_tidy: Vec<PathBuf> = records.iter().filter(|r| new.contains(&r.path)).map(|r| r.path.clone()).collect();
+    db.add_to_tidy(&to_tidy)?;
+    for root in roots.iter().filter(|r| !report.unavailable.contains(r)) {
+        db.set_root_scanned(root)?;
+    }
     report.updated = records.len();
     report.removed = removed.len();
+    report.to_tidy = to_tidy.len();
     Ok(report)
 }
 
@@ -216,5 +235,24 @@ mod tests {
         assert_eq!(report.unavailable, std::slice::from_ref(&root));
         assert_eq!(report.removed, 0);
         assert_eq!(paths, [root.join("a.cbz")]);
+    }
+
+    #[test]
+    fn comics_new_since_the_first_scan_are_to_tidy() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("library.db");
+        let root = dir.path().join("comics");
+        Database::open(&db_path).unwrap().add_root(&root, crate::library::LibraryKind::Comic).unwrap();
+        write_comic(&root.join("old.cbz"));
+        let (report, _) = scan_paths(&db_path, &root);
+        assert_eq!(report.to_tidy, 0, "already there when the folder was added");
+
+        write_comic(&root.join("Batman/new.cbz"));
+        let (report, _) = scan_paths(&db_path, &root.join("Batman"));
+        assert_eq!(report.to_tidy, 1, "refreshing a subfolder finds them too");
+        let (report, _) = scan_paths(&db_path, &root);
+        assert_eq!(report.to_tidy, 0, "only once");
+        let to_tidy = Database::open(&db_path).unwrap().to_tidy().unwrap();
+        assert_eq!(to_tidy, HashSet::from([root.join("Batman/new.cbz")]));
     }
 }

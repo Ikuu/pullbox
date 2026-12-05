@@ -1,6 +1,7 @@
 //! Interaction shared by the list and grid views: clicking, the right-click
 //! menu and keyboard shortcuts.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use super::Selection;
@@ -11,6 +12,10 @@ use crate::library::{ComicRecord, LibraryKind, Root, kind_of};
 /// The menu item that fills empty fields from Metron, and what it does.
 pub const METRON_DETAILS_LABEL: &str = "Fill Empty Fields from Metron…";
 pub const METRON_DETAILS_HOVER: &str = "Fill in fields ComicVine doesn't have — age rating, imprint, genre, format, barcode, and the issue count of a finished series — from Metron, where they're empty. Shows what would change before anything is written.\n\nWorks for comics already looked up on ComicVine. Takes a few seconds a comic: Metron allows 20 requests a minute.";
+
+/// The menu item that tidies comics up, and what it does.
+pub const TIDY_UP_LABEL: &str = "Tidy Up…";
+pub const TIDY_UP_HOVER: &str = "Convert, look up, remove bad pages and compress, one step after another, as chosen in Settings. Look-ups and bad pages are shown to check before anything is written.";
 
 /// Something the user asked to do with comics.
 pub enum ComicAction {
@@ -24,6 +29,10 @@ pub enum ComicAction {
     LookUp(Vec<PathBuf>),
     /// Fill in the fields Metron has and ComicVine doesn't.
     AddMetronDetails(Vec<PathBuf>),
+    /// Convert, look up, remove bad pages and compress, as set in Settings.
+    TidyUp(Vec<PathBuf>),
+    /// Take these comics off the To Tidy list without tidying them.
+    MarkTidied(Vec<PathBuf>),
     /// Show the comic in its folder, e.g. from Recently Added or a search.
     ShowInLibrary(PathBuf),
     OpenInFileManager(PathBuf),
@@ -39,6 +48,8 @@ pub struct ComicView<'a> {
     pub roots: &'a [Root],
     /// The folder shown, if the view is a folder with no search applied.
     pub folder: Option<&'a Path>,
+    /// Comics on the To Tidy list.
+    pub to_tidy: &'a HashSet<PathBuf>,
 }
 
 impl ComicView<'_> {
@@ -117,6 +128,15 @@ impl ComicView<'_> {
             return Some(ComicAction::EditPages(comic.path.clone()));
         }
         ui.separator();
+        if ui.add(icons::button("edit-clear-all", "", TIDY_UP_LABEL)).on_hover_text(TIDY_UP_HOVER).clicked() {
+            return Some(ComicAction::TidyUp(self.selected()));
+        }
+        let selected = self.selected();
+        if selected.iter().any(|p| self.to_tidy.contains(p))
+            && ui.add(icons::button("checkmark", "", "Mark as Tidied")).on_hover_text("Take it off To Tidy as it is").clicked()
+        {
+            return Some(ComicAction::MarkTidied(selected));
+        }
         if ui.add(icons::button("convert", "", "Convert to CBZ")).clicked() {
             return Some(ComicAction::ConvertToCbz(self.selected()));
         }

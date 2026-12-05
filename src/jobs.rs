@@ -43,6 +43,9 @@ pub enum JobEvent {
 pub struct JobReport {
     pub succeeded: usize,
     pub errors: Vec<(PathBuf, String)>,
+    /// Comics whose file was replaced by one at another path, e.g. `.cbr` →
+    /// `.cbz`: the old path and the new.
+    pub moved: Vec<(PathBuf, PathBuf)>,
     pub cancelled: bool,
     /// Total size of the successfully processed comics before and after.
     pub bytes_before: u64,
@@ -124,11 +127,15 @@ fn run(
             if kind == JobKind::CompressAvif && size_before > 0 {
                 db.record_original_size(&record.path, size_before)?;
             }
+            let new_path = record.path.clone();
             db.apply_changes(&[record], &removed)?;
-            Ok(size_after)
+            Ok((size_after, new_path))
         });
         match result {
-            Ok(size_after) => {
+            Ok((size_after, new_path)) => {
+                if new_path != *path {
+                    report.moved.push((path.clone(), new_path));
+                }
                 report.succeeded += 1;
                 report.bytes_before += size_before;
                 report.bytes_after += size_after;

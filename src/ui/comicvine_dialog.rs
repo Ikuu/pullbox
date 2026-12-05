@@ -21,6 +21,8 @@ pub struct Target {
 pub enum ScrapeOutcome {
     /// Metadata to write, per comic.
     Apply(Vec<(PathBuf, FieldValues)>),
+    /// Tidy Up: go on to the next step without applying anything.
+    Skip,
     Cancel,
 }
 
@@ -74,6 +76,8 @@ pub struct ComicVineDialog {
     selected: usize,
     /// Text of the button that applies the matches.
     apply_label: &'static str,
+    /// A step of Tidy Up, which can be skipped.
+    tidy: bool,
     /// Publishers whose series are hidden and skipped by auto-matching.
     ignored_publishers: Vec<String>,
     /// Whether `ignored_publishers` changed since the app last saved it.
@@ -165,10 +169,17 @@ impl ComicVineDialog {
             items,
             selected: 0,
             apply_label,
+            tidy: false,
             ignored_publishers,
             ignored_changed: false,
             preview_height: None,
         }
+    }
+
+    /// Makes it a step of Tidy Up: it can be skipped, and Cancel stops tidying.
+    pub fn in_tidy_up(mut self) -> Self {
+        self.tidy = true;
+        self
     }
 
     /// The ignored publishers, if the user changed them since the last call.
@@ -482,7 +493,10 @@ impl ComicVineDialog {
                 if ui.add_enabled(count > 0, apply).clicked() {
                     outcome = Some(ScrapeOutcome::Apply(self.to_apply()));
                 }
-                if ui.button("Cancel").clicked() {
+                if self.tidy && ui.button("Skip").on_hover_text("Go on to the next step without changing these comics").clicked() {
+                    outcome = Some(ScrapeOutcome::Skip);
+                }
+                if ui.button(if self.tidy { "Stop Tidying" } else { "Cancel" }).clicked() {
                     outcome = Some(ScrapeOutcome::Cancel);
                 }
             });

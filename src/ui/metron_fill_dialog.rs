@@ -58,6 +58,8 @@ fn field_label(field: &str) -> &str {
 pub enum MetronFillOutcome {
     /// The ticked changes, per comic.
     Apply(Vec<(PathBuf, FieldValues)>),
+    /// Tidy Up: go on to the next step without applying anything.
+    Skip,
     Cancel,
 }
 
@@ -90,6 +92,8 @@ pub struct MetronFillDialog {
     running: bool,
     /// Why the lookup stopped early, if it did.
     stopped: Option<String>,
+    /// A step of Tidy Up, which can be skipped.
+    tidy: bool,
 }
 
 impl Drop for MetronFillDialog {
@@ -136,7 +140,13 @@ impl MetronFillDialog {
             }
             send(Event::Finished);
         });
-        Self { items, events, stop, current: None, running: true, stopped: None }
+        Self { items, events, stop, current: None, running: true, stopped: None, tidy: false }
+    }
+
+    /// Makes it a step of Tidy Up: it can be skipped, and Cancel stops tidying.
+    pub fn in_tidy_up(mut self) -> Self {
+        self.tidy = true;
+        self
     }
 
     fn receive_events(&mut self) {
@@ -262,10 +272,14 @@ impl MetronFillDialog {
                     (n, 1) => format!("Apply {n} Changes"),
                     (n, c) => format!("Apply {n} Changes to {c} Comics"),
                 };
+                let label = if self.tidy { format!("{label} and Continue") } else { label };
                 if ui.add_enabled(changes > 0, egui::Button::new(label)).clicked() {
                     outcome = Some(MetronFillOutcome::Apply(self.to_apply()));
                 }
-                if ui.button("Cancel").clicked() {
+                if self.tidy && ui.button("Skip").on_hover_text("Go on to the next step without changing these comics").clicked() {
+                    outcome = Some(MetronFillOutcome::Skip);
+                }
+                if ui.button(if self.tidy { "Stop Tidying" } else { "Cancel" }).clicked() {
                     outcome = Some(MetronFillOutcome::Cancel);
                 }
             });

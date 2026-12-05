@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::convert::CompressOptions;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -31,6 +33,34 @@ pub struct Settings {
     pub show_details: bool,
     /// Titles of the list columns the user has hidden.
     pub hidden_columns: Vec<String>,
+    /// What Tidy Up does.
+    pub tidy: TidySteps,
+}
+
+/// The steps Tidy Up takes, in this order. Each can be turned off in Settings.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TidySteps {
+    pub convert_to_cbz: bool,
+    /// ComicVine for comics, AniList for manga.
+    pub look_up: bool,
+    pub metron: bool,
+    pub bad_pages: bool,
+    pub compress: bool,
+    pub compress_options: CompressOptions,
+}
+
+impl Default for TidySteps {
+    fn default() -> Self {
+        Self {
+            convert_to_cbz: true,
+            look_up: true,
+            metron: true,
+            bad_pages: true,
+            compress: true,
+            compress_options: CompressOptions::default(),
+        }
+    }
 }
 
 impl Default for Settings {
@@ -47,6 +77,7 @@ impl Default for Settings {
             recent_days: 30,
             show_details: true,
             hidden_columns: Vec::new(),
+            tidy: TidySteps::default(),
         }
     }
 }

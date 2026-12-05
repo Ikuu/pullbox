@@ -17,6 +17,8 @@ pub enum Scope {
     All,
     /// Comics added in the last few days.
     Recent,
+    /// New comics that haven't been tidied up.
+    ToTidy,
     /// A folder, with or without its subfolders.
     Folder(PathBuf),
 }
@@ -47,6 +49,8 @@ pub enum TreeAction {
     RemoveRoot(PathBuf),
     /// Open the pull list of followed series.
     PullList,
+    /// Tidy up every comic on the To Tidy list.
+    TidyUpAll,
     /// Follow a series on the pull list, or stop following it.
     Follow { series: SeriesKey, follow: bool },
     /// Change what a library folder holds.
@@ -62,6 +66,8 @@ pub struct FolderTree {
     recent: usize,
     /// New issues on the pull list.
     pull_new: usize,
+    /// Comics on the To Tidy list.
+    to_tidy: usize,
 }
 
 struct FolderNode {
@@ -110,11 +116,15 @@ impl FolderTree {
             .collect();
 
         let recent = comics.iter().filter(|c| c.added >= recent_since).count();
-        Self { roots, total: comics.len(), recent, pull_new: 0 }
+        Self { roots, total: comics.len(), recent, pull_new: 0, to_tidy: 0 }
     }
 
     pub fn set_pull_count(&mut self, new_issues: usize) {
         self.pull_new = new_issues;
+    }
+
+    pub fn set_to_tidy_count(&mut self, count: usize) {
+        self.to_tidy = count;
     }
 
     /// Which series are on the pull list, for the folders' menus.
@@ -142,15 +152,32 @@ impl FolderTree {
         let entries = [
             (Scope::All, "document-multiple", "All Comics", self.total),
             (Scope::Recent, "clock", "Recently Added", self.recent),
+            (Scope::ToTidy, "edit-clear-all", "To Tidy", self.to_tidy),
         ];
         for (entry, icon, name, count) in entries {
             let is_selected = !pull_list && *scope == entry;
             let mut response = entry_label(ui, is_selected, icon, name, count);
-            if entry == Scope::Recent {
-                response = response.on_hover_text("Newest first. Change how far back it looks in Settings.");
+            match entry {
+                Scope::Recent => response = response.on_hover_text("Newest first. Change how far back it looks in Settings."),
+                Scope::ToTidy => {
+                    response = response.on_hover_text(
+                        "Comics that have turned up in the library and haven't been tidied up: \
+                         converted, looked up, rid of bad pages and compressed. Right-click for Tidy Up All.",
+                    );
+                }
+                _ => {}
             }
             if response.clicked() {
-                action = Some(click_action(is_selected, entry));
+                action = Some(click_action(is_selected, entry.clone()));
+            }
+            if entry == Scope::ToTidy {
+                response.context_menu(|ui| {
+                    if ui.add_enabled(self.to_tidy > 0, icons::button("edit-clear-all", "", "Tidy Up All…")).clicked() {
+                        action = Some(TreeAction::TidyUpAll);
+                        ui.close();
+                    }
+                });
+                continue;
             }
             response.context_menu(|ui| {
                 if ui.add(icons::button("view-refresh", "", "Refresh Library").shortcut_text("F5")).clicked() {

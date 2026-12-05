@@ -71,6 +71,8 @@ pub struct AniListDialog {
     selected: usize,
     /// Text of the button that applies the matches.
     apply_label: &'static str,
+    /// A step of Tidy Up, which can be skipped.
+    tidy: bool,
     /// Height of the last match preview shown, measured so the results can
     /// take the rest.
     preview_height: Option<f32>,
@@ -159,7 +161,13 @@ impl AniListDialog {
             })
             .collect();
 
-        Self { session, items, selected: 0, apply_label, preview_height: None }
+        Self { session, items, selected: 0, apply_label, tidy: false, preview_height: None }
+    }
+
+    /// Makes it a step of Tidy Up: it can be skipped, and Cancel stops tidying.
+    pub fn in_tidy_up(mut self) -> Self {
+        self.tidy = true;
+        self
     }
 
     pub fn show(&mut self, ctx: &egui::Context) -> Option<ScrapeOutcome> {
@@ -391,7 +399,10 @@ impl AniListDialog {
                 if ui.add_enabled(count > 0, apply).clicked() {
                     outcome = Some(ScrapeOutcome::Apply(self.to_apply()));
                 }
-                if ui.button("Cancel").clicked() {
+                if self.tidy && ui.button("Skip").on_hover_text("Go on to the next step without changing these comics").clicked() {
+                    outcome = Some(ScrapeOutcome::Skip);
+                }
+                if ui.button(if self.tidy { "Stop Tidying" } else { "Cancel" }).clicked() {
                     outcome = Some(ScrapeOutcome::Cancel);
                 }
             });

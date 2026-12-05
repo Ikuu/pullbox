@@ -15,7 +15,8 @@ use walkdir::WalkDir;
 use crate::archive;
 use crate::util::tool;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct CompressOptions {
     /// Lossy quality 0–100; ignored when `lossless`.
     pub quality: u8,

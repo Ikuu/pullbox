@@ -1,7 +1,11 @@
 //! The Find Bad Pages window: looks through comics for pages that look like
 //! ones on the bad page list (scanner credits, adverts), and keeps the list.
 //! It isn't modal, so comics it lists can be opened in the library while it
-//! stays up.
+//! stays up. Every page found is ticked; untick one that isn't really bad
+//! to keep it.
+//!
+//! Tidy Up uses it too, for just the comics being tidied, with buttons to
+//! go on to the next step instead of the bad page list.
 //!
 //! Every page has to be decoded to be fingerprinted, which takes a while, so
 //! fingerprints are kept in the library database until their comic changes.
@@ -39,6 +43,8 @@ pub enum BadPagesOutcome {
     EditPages(PathBuf),
     /// Rewrite these comics keeping only these pages.
     Remove(Vec<(PathBuf, Vec<String>)>),
+    /// Tidy Up: go on without removing anything.
+    Continue,
     /// Take this page off the bad page list.
     Forget(i64),
 }
@@ -81,6 +87,10 @@ pub struct BadPagesDialog {
     stopped: bool,
     /// Comics having their bad pages removed: no longer listed.
     removing: HashSet<PathBuf>,
+    /// Pages found that the user says aren't bad, by comic and page name.
+    unticked: HashSet<(PathBuf, String)>,
+    /// Part of Tidy Up rather than Find Bad Pages.
+    tidy: bool,
 }
 
 impl Drop for BadPagesDialog {
@@ -93,6 +103,22 @@ impl Drop for BadPagesDialog {
 
 impl BadPagesDialog {
     pub fn new(scope: String, comics: Vec<(PathBuf, Format)>, known: Vec<BadPage>, db_path: PathBuf, ctx: &egui::Context) -> Self {
+        Self::with_purpose(scope, comics, known, db_path, false, ctx)
+    }
+
+    /// The Tidy Up step that removes bad pages from the comics being tidied.
+    pub fn for_tidy_up(comics: Vec<(PathBuf, Format)>, known: Vec<BadPage>, db_path: PathBuf, ctx: &egui::Context) -> Self {
+        Self::with_purpose("the comics being tidied".to_owned(), comics, known, db_path, true, ctx)
+    }
+
+    fn with_purpose(
+        scope: String,
+        comics: Vec<(PathBuf, Format)>,
+        known: Vec<BadPage>,
+        db_path: PathBuf,
+        tidy: bool,
+        ctx: &egui::Context,
+    ) -> Self {
         let cbr_count = comics.iter().filter(|(_, format)| *format == Format::Cbr).count();
         let comics = comics.into_iter().filter(|(_, format)| *format == Format::Cbz).map(|(path, _)| path).collect();
         let mut dialog = Self {
@@ -109,6 +135,8 @@ impl BadPagesDialog {
             run: None,
             stopped: false,
             removing: HashSet::new(),
+            unticked: HashSet::new(),
+            tidy,
         };
         if !dialog.known.is_empty() {
             dialog.start(ctx);
@@ -182,6 +210,7 @@ impl BadPagesDialog {
         for i in changed {
             self.scanned.remove(&i);
             self.removing.remove(&self.comics[i]);
+            self.unticked.retain(|(path, _)| *path != self.comics[i]);
         }
         self.refind();
     }
@@ -241,24 +270,45 @@ impl BadPagesDialog {
         self.findings.iter().filter(|f| !self.removing.contains(&self.comics[f.comic]))
     }
 
-    /// The pages a comic keeps once its bad pages are removed; empty if
-    /// every page looks bad.
+    /// Whether page `n` of a comic found to have bad pages is to be removed.
+    fn ticked(&self, finding: &Finding, n: usize) -> bool {
+        let Some(scanned) = self.scanned.get(&finding.comic) else { return false };
+        !self.unticked.contains(&(self.comics[finding.comic].clone(), scanned.pages[n].name.clone()))
+    }
+
+    /// The pages a comic keeps once its ticked bad pages are removed; empty
+    /// if every page would go.
     fn kept(&self, finding: &Finding) -> Vec<String> {
         let Some(scanned) = self.scanned.get(&finding.comic) else { return Vec::new() };
-        let bad: HashSet<usize> = finding.pages.iter().map(|(n, _)| *n).collect();
+        let bad: HashSet<usize> = finding.pages.iter().map(|(n, _)| *n).filter(|&n| self.ticked(finding, n)).collect();
         scanned.pages.iter().enumerate().filter(|(n, _)| !bad.contains(n)).map(|(_, p)| p.name.clone()).collect()
+    }
+
+    /// The comics to rewrite and the pages each keeps: those with a page
+    /// ticked, unless every page would go.
+    fn removals(&self) -> Vec<(PathBuf, Vec<String>)> {
+        self.visible()
+            .filter(|f| f.pages.iter().any(|&(n, _)| self.ticked(f, n)))
+            .map(|f| (self.comics[f.comic].clone(), self.kept(f)))
+            .filter(|(_, kept)| !kept.is_empty())
+            .collect()
     }
 
     pub fn show(&mut self, ctx: &egui::Context) -> Option<BadPagesOutcome> {
         self.poll();
+        // Nothing for Tidy Up to show: go straight on.
+        if self.tidy && self.run.is_none() && !self.stopped && self.findings.is_empty() && self.errors.is_empty() {
+            return Some(BadPagesOutcome::Continue);
+        }
+        let title = if self.tidy { "Tidy Up: Bad Pages" } else { "Find Bad Pages" };
         let mut outcome = None;
         let mut open = true;
-        egui::Window::new("Find Bad Pages")
+        egui::Window::new(title)
             .title_bar(false)
             .default_size([720.0, 600.0])
             .show(ctx, |ui| {
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-                open = !window_header(ui, "Find Bad Pages");
+                open = !window_header(ui, title);
                 if self.known.is_empty() {
                     empty_list(ui);
                     return;
@@ -266,7 +316,9 @@ impl BadPagesDialog {
                 outcome = self.header(ui);
                 ui.separator();
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                    if let Some(o) = self.list(ui) {
+                    if !self.tidy
+                        && let Some(o) = self.list(ui)
+                    {
                         outcome = Some(o);
                     }
                     if let Some(o) = self.body(ui) {
@@ -296,7 +348,8 @@ impl BadPagesDialog {
             } else {
                 let checked = if self.stopped { format!("Stopped after {} of {total} comics", self.checked) } else { format!("{total} comics checked") };
                 ui.label(format!("{checked}, {} with bad pages.", self.visible().count()));
-                if ui
+                if !self.tidy
+                    && ui
                     .button("Check Again")
                     .on_hover_text("Comics that haven't changed since they were last checked are quick to check again")
                     .clicked()
@@ -309,11 +362,10 @@ impl BadPagesDialog {
             ui.weak(format!("{} CBR comics weren't checked, as pages can't be removed from them. Convert them to CBZ first.", self.cbr_count));
         }
 
-        let removals: Vec<(PathBuf, Vec<String>)> = self
-            .visible()
-            .map(|f| (self.comics[f.comic].clone(), self.kept(f)))
-            .filter(|(_, kept)| !kept.is_empty())
-            .collect();
+        let removals = self.removals();
+        if self.tidy {
+            return self.tidy_buttons(ui, removals);
+        }
         if removals.is_empty() {
             return None;
         }
@@ -321,9 +373,38 @@ impl BadPagesDialog {
         ui.horizontal(|ui| {
             let count = removals.len();
             let label = if count == 1 { "Remove Bad Pages from 1 Comic".to_owned() } else { format!("Remove Bad Pages from {count} Comics") };
-            if ui.button(label).on_hover_text("Rewrites these comics without the pages listed; originals are moved to the Trash").clicked() {
+            if ui.button(label).on_hover_text("Rewrites these comics without the ticked pages; originals are moved to the Trash").clicked() {
                 self.removing.extend(removals.iter().map(|(path, _)| path.clone()));
                 outcome = Some(BadPagesOutcome::Remove(removals));
+            }
+        });
+        outcome
+    }
+
+    /// Tidy Up's way on: remove the ticked pages, or don't. Closing the
+    /// window stops tidying up.
+    fn tidy_buttons(&self, ui: &mut egui::Ui, removals: Vec<(PathBuf, Vec<String>)>) -> Option<BadPagesOutcome> {
+        ui.weak("Untick pages that aren't really bad to keep them.");
+        let mut outcome = None;
+        ui.horizontal(|ui| {
+            let checking = self.run.is_some();
+            let label = match removals.len() {
+                1 => "Remove from 1 Comic and Continue".to_owned(),
+                n => format!("Remove from {n} Comics and Continue"),
+            };
+            let remove = ui
+                .add_enabled(!checking && !removals.is_empty(), egui::Button::new(label))
+                .on_hover_text("Rewrites these comics without the ticked pages; originals are moved to the Trash")
+                .on_disabled_hover_text(if checking { "Wait for every comic to be checked" } else { "No pages are ticked" });
+            if remove.clicked() {
+                outcome = Some(BadPagesOutcome::Remove(removals));
+            }
+            let skip = ui.add_enabled(!checking, egui::Button::new("Continue Without Removing"));
+            if skip.clicked() {
+                outcome = Some(BadPagesOutcome::Continue);
+            }
+            if ui.button("Stop Tidying").on_hover_text("The comics stay on To Tidy").clicked() {
+                outcome = Some(BadPagesOutcome::Close);
             }
         });
         outcome
@@ -371,22 +452,36 @@ impl BadPagesDialog {
                 if let Some(o) = comic_link(ui, path) {
                     outcome = Some(o);
                 }
-                if ui.small_button("Edit Pages…").on_hover_text("Open it in the page editor with its bad pages removed").clicked() {
+                // The page editor saves on its own, which Tidy Up waits for no job to do.
+                if !self.tidy
+                    && ui.small_button("Edit Pages…").on_hover_text("Open it in the page editor with its bad pages removed").clicked()
+                {
                     outcome = Some(BadPagesOutcome::EditPages(path.clone()));
                 }
             });
-            let pages: Vec<(usize, String, Option<&BadPage>)> = finding
+            let ticked: Vec<bool> = finding.pages.iter().map(|&(n, _)| self.ticked(finding, n)).collect();
+            let pages: Vec<(usize, String, bool, Option<&BadPage>)> = finding
                 .pages
                 .iter()
-                .map(|&(n, id)| {
+                .zip(ticked)
+                .map(|(&(n, id), ticked)| {
                     let name = self.scanned.get(&comic).map(|s| s.pages[n].name.clone()).unwrap_or_default();
-                    (n, name, self.known.iter().find(|b| b.id == id))
+                    (n, name, ticked, self.known.iter().find(|b| b.id == id))
                 })
                 .collect();
             let every_page = self.kept(finding).is_empty();
             ui.indent(path, |ui| {
-                for (n, name, bad) in pages {
+                for (n, name, ticked, bad) in pages {
                     ui.horizontal(|ui| {
+                        let mut tick = ticked;
+                        if ui.checkbox(&mut tick, "").on_hover_text("Remove this page").changed() {
+                            let key = (path.clone(), name.clone());
+                            if tick {
+                                self.unticked.remove(&key);
+                            } else {
+                                self.unticked.insert(key);
+                            }
+                        }
                         if let Some(bad) = bad {
                             let picture = picture(&mut self.pictures, bad, ui.ctx());
                             show_picture(ui, picture.as_ref(), MATCH_TILE).on_hover_text(format!("Looks like the bad page marked in {}", bad.label));
@@ -396,7 +491,7 @@ impl BadPagesDialog {
                     });
                 }
                 if every_page {
-                    ui.colored_label(theme::palette().neutral, "Every page looks like a bad page, so it's left alone.");
+                    ui.colored_label(theme::palette().neutral, "Every ticked page looks like a bad page, so it's left alone.");
                 }
             });
         }
@@ -529,6 +624,12 @@ mod tests {
         assert_eq!(found, [(Path::new("/c/a.cbz"), &[(0, 1)][..]), (Path::new("/c/b.cbz"), &[(2, 1)][..])]);
         assert_eq!(d.kept(&d.findings[1]), ["01.jpg", "02.jpg"]);
         assert!(d.kept(&d.findings[0]).is_empty(), "every page is bad, so it's left alone");
+        assert_eq!(d.removals(), [(PathBuf::from("/c/b.cbz"), vec!["01.jpg".to_owned(), "02.jpg".to_owned()])]);
+
+        // Not really bad: kept.
+        d.unticked.insert((PathBuf::from("/c/b.cbz"), "zz.jpg".to_owned()));
+        assert_eq!(d.kept(&d.findings[1]), ["01.jpg", "02.jpg", "zz.jpg"]);
+        assert!(d.removals().is_empty());
 
         d.set_known(Vec::new(), &ctx);
         assert!(d.findings.is_empty(), "forgotten");

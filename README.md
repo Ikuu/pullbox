@@ -15,6 +15,16 @@ A desktop app for managing, tagging and compressing CBZ/CBR comic libraries.
   left.
 - **Recently Added**: the newest comics in the library, newest first. How far
   back it looks is set in Settings (30 days by default).
+- **To Tidy and Tidy Up**: comics that turn up in a library folder after it
+  was first scanned go on the **To Tidy** list in the sidebar (comics already
+  there when you add a folder don't). **Tidy Up…** (toolbar, Comic menu,
+  right-click, or **Tidy Up All…** on To Tidy) takes comics through these
+  steps in turn: convert CBRs to CBZ, look them up on ComicVine (or manga on
+  AniList), fill empty fields from Metron, remove bad pages and compress to
+  AVIF. You check the look-up matches, Metron's changes and the bad pages
+  found (untick any that aren't bad) before anything is written, and can skip
+  a step or stop. Choose the steps and compression quality in Settings. Comics
+  leave To Tidy once every step is done, or with **Mark as Tidied**.
 - **Series check**: finds missing issues, issues you have more than once and
   identical files, for the whole library (Tools menu) or one folder (right-click
   it). Trades count for the issues they collect, read from "Collects …" in their

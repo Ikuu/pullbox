@@ -14,6 +14,7 @@ mod settings;
 mod suwayomi;
 mod theme;
 mod thumbnails;
+mod tidy;
 mod ui;
 mod util;
 

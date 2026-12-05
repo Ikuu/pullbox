@@ -1,6 +1,6 @@
 //! SQLite cache of library folders and the comics found in them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -16,10 +16,10 @@ use crate::metron;
 
 /// Tables of extra facts about comics, keyed by path. Their rows follow a
 /// comic when it's renamed and go when it leaves the library.
-const COMIC_DATA_TABLES: [&str; 4] = ["collects", "original_sizes", "metron_collects", "page_fingerprints"];
+const COMIC_DATA_TABLES: [&str; 5] = ["collects", "original_sizes", "metron_collects", "page_fingerprints", "to_tidy"];
 
 /// Bump when the schema changes and add a step to `migrate`.
-const SCHEMA_VERSION: i32 = 13;
+const SCHEMA_VERSION: i32 = 14;
 
 pub struct Database {
     conn: Connection,
@@ -231,6 +231,15 @@ impl Database {
                  );",
             )?;
         }
+        if version < 14 && !self.has_column("roots", "scanned")? {
+            // Whether a library folder has been scanned since it was added:
+            // only comics that turn up in one afterwards are new. Folders
+            // added before this count as scanned.
+            self.conn.execute_batch("ALTER TABLE roots ADD COLUMN scanned INTEGER NOT NULL DEFAULT 1;")?;
+        }
+        // Comics that turned up since their library folder was first
+        // scanned and haven't been tidied up yet. A new table only.
+        self.conn.execute_batch("CREATE TABLE IF NOT EXISTS to_tidy (path TEXT PRIMARY KEY);")?;
         // Pages marked as bad, and every page's fingerprint, kept until its
         // comic changes, so finding bad pages again is quick. Created every
         // time rather than as a numbered step, as they're new tables only.
@@ -275,13 +284,28 @@ impl Database {
         Ok(roots)
     }
 
-    /// Adds a library folder, or changes the kind of one already added.
+    /// Adds a library folder, or changes the kind of one already added. A
+    /// new one isn't scanned yet, so the comics already in it aren't new.
     pub fn add_root(&self, path: &Path, kind: LibraryKind) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO roots (path, kind) VALUES (?1, ?2)
+            "INSERT INTO roots (path, kind, scanned) VALUES (?1, ?2, 0)
              ON CONFLICT (path) DO UPDATE SET kind = excluded.kind",
             [path_str(path)?, kind.key()],
         )?;
+        Ok(())
+    }
+
+    /// Library folders scanned at least once since they were added.
+    pub fn scanned_roots(&self) -> Result<Vec<PathBuf>> {
+        let mut stmt = self.conn.prepare("SELECT path FROM roots WHERE scanned != 0")?;
+        let roots = stmt.query_map([], |r| Ok(PathBuf::from(r.get::<_, String>(0)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(roots)
+    }
+
+    /// Notes that a library folder has been scanned (doing nothing if
+    /// `path` isn't one).
+    pub fn set_root_scanned(&self, path: &Path) -> Result<()> {
+        self.conn.execute("UPDATE roots SET scanned = 1 WHERE path = ?1", [path_str(path)?])?;
         Ok(())
     }
 
@@ -709,6 +733,34 @@ impl Database {
         Ok(())
     }
 
+    // ----- tidying up -----
+
+    /// Comics that are new since their library folder was first scanned and
+    /// haven't been tidied up.
+    pub fn to_tidy(&self) -> Result<HashSet<PathBuf>> {
+        let mut stmt = self.conn.prepare("SELECT path FROM to_tidy")?;
+        let paths = stmt.query_map([], |r| Ok(PathBuf::from(r.get::<_, String>(0)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(paths)
+    }
+
+    pub fn add_to_tidy(&mut self, paths: &[PathBuf]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for path in paths {
+            tx.execute("INSERT OR IGNORE INTO to_tidy (path) VALUES (?1)", [path_str(path)?])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn mark_tidied(&mut self, paths: &[PathBuf]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for path in paths {
+            tx.execute("DELETE FROM to_tidy WHERE path = ?1", [path_str(path)?])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     // ----- comics -----
 
     pub fn all_comics(&self) -> Result<Vec<ComicRecord>> {
@@ -998,6 +1050,41 @@ mod tests {
 
         let db = Database::open(&path).unwrap();
         assert_eq!(db.added(Path::new("/lib/a.cbz")).unwrap(), Some(100));
+    }
+
+    #[test]
+    fn only_folders_added_since_count_as_unscanned() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.db");
+        let db = Database::open(&path).unwrap();
+        db.add_root(Path::new("/lib/old"), LibraryKind::Comic).unwrap();
+        // As a database from before folders remembered being scanned.
+        db.conn.execute_batch("ALTER TABLE roots DROP COLUMN scanned;").unwrap();
+        db.conn.pragma_update(None, "user_version", 13).unwrap();
+        drop(db);
+
+        let db = Database::open(&path).unwrap();
+        db.add_root(Path::new("/lib/new"), LibraryKind::Comic).unwrap();
+        assert_eq!(db.scanned_roots().unwrap(), [PathBuf::from("/lib/old")]);
+        db.set_root_scanned(Path::new("/lib/new")).unwrap();
+        // Changing its kind doesn't make it new again.
+        db.add_root(Path::new("/lib/new"), LibraryKind::Manga).unwrap();
+        assert_eq!(db.scanned_roots().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn comics_to_tidy_follow_renames_and_go_with_removals() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(&dir.path().join("library.db")).unwrap();
+        let (a, b, c) = (PathBuf::from("/lib/a.cbr"), PathBuf::from("/lib/b.cbz"), PathBuf::from("/lib/c.cbz"));
+        db.apply_changes(&[record("/lib/a.cbr", 1), record("/lib/b.cbz", 1), record("/lib/c.cbz", 1)], &[]).unwrap();
+        db.add_to_tidy(&[a.clone(), b.clone(), c.clone()]).unwrap();
+
+        db.move_comic_data(&a, Path::new("/lib/a.cbz")).unwrap();
+        db.apply_changes(&[record("/lib/a.cbz", 1)], &[a]).unwrap();
+        db.apply_changes(&[], &[b]).unwrap();
+        db.mark_tidied(&[c]).unwrap();
+        assert_eq!(db.to_tidy().unwrap(), HashSet::from([PathBuf::from("/lib/a.cbz")]));
     }
 
     #[test]

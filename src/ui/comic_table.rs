@@ -94,7 +94,7 @@ impl ComicTable {
     pub fn sort_for_scope(&mut self, scope: &Scope) {
         (self.sort_key, self.ascending) = match scope {
             Scope::All => (SortKey::Series, true),
-            Scope::Recent => (SortKey::Added, false),
+            Scope::Recent | Scope::ToTidy => (SortKey::Added, false),
             Scope::Folder(_) => (SortKey::Volume, true),
         };
     }
