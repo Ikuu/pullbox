@@ -5,6 +5,14 @@ section as its GitHub release notes, followed by
 `packaging/release-install.md`. Keep each entry on one line: GitHub shows
 line breaks in release notes as they are.
 
+## 0.6.0 – 2026-12-05
+
+### Additions
+- Metron for the pull list: add a free Metron account in Settings to see whether each followed series is ongoing, completed, cancelled or on hiatus, the next issue announced ("Next: #27, 6 Jan 2027"), and new issues ComicVine hasn't listed yet. Series are matched to Metron by their ComicVine ID
+
+### Changes
+- A followed series with nothing new or announced for three months says "Nothing new since …" and, without Metron to say otherwise, that it may have ended
+
 ## 0.5.4 – 2026-12-04
 
 ### Changes
