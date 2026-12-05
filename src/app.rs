@@ -7,13 +7,14 @@ use anyhow::Result;
 
 use crate::anilist::MangaLookup;
 use crate::archive::{self, Format};
+use crate::bad_pages::{self, NewBadPage};
 use crate::comicvine::Lookup;
 use crate::convert::{self, CompressOptions, Rewrite};
 use crate::jobs::{self, JobEvent, JobHandle, JobKind, JobReport};
 use crate::library::scanner::{self, ScanEvent, ScanHandle, ScanReport};
 use crate::library::{ComicRecord, Database, LibraryKind, Root, kind_of, pull_list, stats};
 use crate::ui::{
-    ALREADY_COMPRESSED, AboutDialog, AddFolderDialog, AddFolderOutcome, AniListDialog, AniListTarget, ComicAction, ComicGrid, ComicTable, ComicVineDialog, ComicVineTarget, ComicView, CompressDialog, CompressOutcome,
+    ALREADY_COMPRESSED, AboutDialog, AddFolderDialog, AddFolderOutcome, AniListDialog, AniListTarget, BadPagesDialog, BadPagesOutcome, ComicAction, ComicGrid, ComicTable, ComicVineDialog, ComicVineTarget, ComicView, CompressDialog, CompressOutcome,
     DetailsPane, EditorOutcome, ErrorsDialog, FieldValues, FolderTree, HealthDialog, HealthOutcome, InfoEditor, PageEditor,
     PageEditorOutcome, PullListOutcome, PullListView, QuitOutcome, Scope, ScrapeOutcome,
     ArcsOutcome, Selection, SeriesCheckDialog, SeriesCheckOutcome, SettingsDialog, SettingsOutcome, StatsDialog,
@@ -66,6 +67,7 @@ pub struct PullboxApp {
     compress_dialog: Option<CompressDialog>,
     series_check: Option<SeriesCheckDialog>,
     health: Option<HealthDialog>,
+    bad_pages: Option<BadPagesDialog>,
     page_editor: Option<PageEditor>,
     /// Kept once made, so a check carries on while the library is shown.
     pull_list: Option<PullListView>,
@@ -148,6 +150,7 @@ impl PullboxApp {
             compress_dialog: None,
             series_check: None,
             health: None,
+            bad_pages: None,
             page_editor: None,
             pull_list: None,
             pull_list_open: false,
@@ -181,6 +184,9 @@ impl PullboxApp {
         self.update_pull_count()?;
         if let Some(pull_list) = &mut self.pull_list {
             pull_list.update_comics(&self.db, &self.comics, &self.roots)?;
+        }
+        if let Some(bad_pages) = &mut self.bad_pages {
+            bad_pages.library_changed(&self.comics);
         }
         self.refresh_visible();
         Ok(())
@@ -622,11 +628,14 @@ impl PullboxApp {
 
     // ----- pages and archive health -----
 
-    fn open_page_editor(&mut self, ctx: &egui::Context, path: &Path) {
+    /// Opens the page editor, which marks pages that look like bad pages,
+    /// and removes them too if `remove_bad`.
+    fn open_page_editor(&mut self, ctx: &egui::Context, path: &Path, remove_bad: bool) {
         if self.job_running() {
             return;
         }
-        match PageEditor::open(path, ctx) {
+        let editor = self.db.bad_pages().and_then(|known| PageEditor::open(path, ctx, known, remove_bad));
+        match editor {
             Ok(editor) => self.page_editor = Some(editor),
             Err(e) => self.report_error(Err(e)),
         }
@@ -645,6 +654,86 @@ impl PullboxApp {
                 self.start_job(ctx, JobKind::EditPages, vec![path], work);
             }
             Some(PageEditorOutcome::Cancel) => self.page_editor = None,
+            Some(PageEditorOutcome::MarkBad { pages, errors }) => {
+                match self.add_bad_pages(pages) {
+                    Ok(0) => {}
+                    Ok(1) => self.notify(ToastKind::Success, "Added a page to the bad page list"),
+                    Ok(n) => self.notify(ToastKind::Success, format!("Added {n} pages to the bad page list")),
+                    Err(e) => self.report_error(Err(e)),
+                }
+                if !errors.is_empty() {
+                    self.notify(ToastKind::Warning, format!("Couldn't add to the bad page list: {}", errors.join("; ")));
+                }
+                self.bad_pages_changed(ctx);
+            }
+            None => {}
+        }
+    }
+
+    // ----- bad pages -----
+
+    /// Adds pages to the bad page list, apart from ones that look like a
+    /// page already on it. Returns how many were added.
+    fn add_bad_pages(&mut self, pages: Vec<NewBadPage>) -> Result<usize> {
+        let mut added = 0;
+        for page in pages {
+            if bad_pages::best_match(&self.db.bad_pages()?, &page.fingerprint).is_none() {
+                self.db.add_bad_page(&page)?;
+                added += 1;
+            }
+        }
+        Ok(added)
+    }
+
+    /// Shows the bad page list as it now is wherever it's used.
+    fn bad_pages_changed(&mut self, ctx: &egui::Context) {
+        match self.db.bad_pages() {
+            Ok(known) => {
+                if let Some(editor) = &mut self.page_editor {
+                    editor.set_known(known.clone());
+                }
+                if let Some(dialog) = &mut self.bad_pages {
+                    dialog.set_known(known, ctx);
+                }
+            }
+            Err(e) => self.report_error(Err(e)),
+        }
+    }
+
+    /// Looks for bad pages in the comics in `folder` (and its subfolders),
+    /// or the whole library.
+    fn open_bad_pages(&mut self, ctx: &egui::Context, folder: Option<PathBuf>) {
+        let known = match self.db.bad_pages() {
+            Ok(known) => known,
+            Err(e) => return self.report_error(Err(e)),
+        };
+        let comics = self.comics_under(folder.as_deref()).into_iter().map(|c| (c.path, c.format)).collect();
+        self.bad_pages = Some(BadPagesDialog::new(scope_label(folder.as_deref()), comics, known, self.db_path.clone(), ctx));
+    }
+
+    fn show_bad_pages(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = &mut self.bad_pages else { return };
+        match dialog.show(ctx) {
+            Some(BadPagesOutcome::Show(path)) => self.show_comic(&path),
+            Some(BadPagesOutcome::EditPages(path)) => self.open_page_editor(ctx, &path, true),
+            Some(BadPagesOutcome::Remove(removals)) => {
+                if self.job_running() {
+                    return;
+                }
+                let paths: Vec<PathBuf> = removals.iter().map(|(path, _)| path.clone()).collect();
+                let kept: HashMap<PathBuf, Vec<String>> = removals.into_iter().collect();
+                let work = move |path: &Path| {
+                    let pages = kept.get(path).cloned();
+                    ComicRecord::load(&convert::rewrite_cbz(path, &Rewrite { pages, remove_junk: false })?)
+                };
+                self.start_job(ctx, JobKind::RemoveBadPages, paths, work);
+            }
+            Some(BadPagesOutcome::Forget(id)) => {
+                let forgotten = self.db.remove_bad_page(id);
+                self.report_error(forgotten);
+                self.bad_pages_changed(ctx);
+            }
+            Some(BadPagesOutcome::Close) => self.bad_pages = None,
             None => {}
         }
     }
@@ -711,7 +800,7 @@ impl PullboxApp {
         let Some(dialog) = &mut self.health else { return };
         match dialog.show(ctx) {
             Some(HealthOutcome::Show(path)) => self.show_comic(&path),
-            Some(HealthOutcome::EditPages(path)) => self.open_page_editor(ctx, &path),
+            Some(HealthOutcome::EditPages(path)) => self.open_page_editor(ctx, &path, false),
             Some(HealthOutcome::Fix(paths)) => {
                 if self.job_running() {
                     return;
@@ -982,6 +1071,7 @@ impl PullboxApp {
             TreeAction::CheckSeries(folder) => self.open_series_check(ctx, folder),
             TreeAction::Stats(folder) => self.open_stats(folder),
             TreeAction::CheckArchives(folder) => self.open_health(ctx, folder),
+            TreeAction::FindBadPages(folder) => self.open_bad_pages(ctx, folder),
             TreeAction::PullList => self.open_pull_list(ctx),
             TreeAction::Follow { series, follow } => self.set_following(ctx, &series, follow),
             TreeAction::StoryArcs(folder) => self.open_story_arcs(&folder),
@@ -996,7 +1086,7 @@ impl PullboxApp {
             ComicAction::EditInfo(paths) => self.open_editor(paths),
             ComicAction::ConvertToCbz(paths) => self.convert_to_cbz(ctx, paths),
             ComicAction::CompressAvif(paths) => self.open_compress_dialog(paths),
-            ComicAction::EditPages(path) => self.open_page_editor(ctx, &path),
+            ComicAction::EditPages(path) => self.open_page_editor(ctx, &path, false),
             ComicAction::LookUp(paths) => self.open_lookup(ctx, paths),
             ComicAction::ShowInLibrary(path) => self.show_comic(&path),
             ComicAction::OpenInFileManager(dir) => self.open_dir(&dir),
@@ -1155,6 +1245,10 @@ impl PullboxApp {
         if ui.add_enabled(can_check, icons::button("checkmark", "", "Check Archives…")).clicked() {
             ui.close();
             self.open_health(ui.ctx(), None);
+        }
+        if ui.add_enabled(can_check, icons::button("edit-find", "", "Find Bad Pages…")).clicked() {
+            ui.close();
+            self.open_bad_pages(ui.ctx(), None);
         }
         if ui.add_enabled(can_check, icons::button("office-chart-bar", "", "Library Stats…")).clicked() {
             ui.close();
@@ -1493,6 +1587,7 @@ impl eframe::App for PullboxApp {
         self.show_errors_dialog(&ctx);
         self.show_series_check(&ctx);
         self.show_health(&ctx);
+        self.show_bad_pages(&ctx);
         self.show_page_editor(&ctx);
         if let Some(stats) = &mut self.stats && !stats.show(&ctx) {
             self.stats = None;

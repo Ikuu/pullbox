@@ -18,6 +18,7 @@ pub enum JobKind {
     CompressAvif,
     EditPages,
     FixArchives,
+    RemoveBadPages,
 }
 
 impl JobKind {
@@ -28,6 +29,7 @@ impl JobKind {
             JobKind::CompressAvif => "Compressing to AVIF",
             JobKind::EditPages => "Saving pages",
             JobKind::FixArchives => "Fixing archives",
+            JobKind::RemoveBadPages => "Removing bad pages",
         }
     }
 }

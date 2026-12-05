@@ -9,12 +9,13 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use super::model::{ComicMeta, ComicRecord, LibraryKind, Root};
 use super::pull_list::{Follow, Listings, MangaChapter, MangaSeries, MetronSeries, SeriesKey};
 use crate::archive::Format;
+use crate::bad_pages::{self, BadPage, Fingerprint, NewBadPage, PageFingerprint};
 use crate::comicvine::{Image, ListedIssue};
 use crate::metron;
 
 /// Tables of extra facts about comics, keyed by path. Their rows follow a
 /// comic when it's renamed and go when it leaves the library.
-const COMIC_DATA_TABLES: [&str; 2] = ["collects", "original_sizes"];
+const COMIC_DATA_TABLES: [&str; 3] = ["collects", "original_sizes", "page_fingerprints"];
 
 /// Bump when the schema changes and add a step to `migrate`.
 const SCHEMA_VERSION: i32 = 12;
@@ -182,7 +183,9 @@ impl Database {
                  CREATE INDEX IF NOT EXISTS metron_issues_series ON metron_issues (metron_series);",
             )?;
         }
-        if version < 12 && !self.has_column("follows", "mangaupdates_series")? {
+        // Not only below version 12: test builds of finding bad pages
+        // numbered their tables 12 too, and skipped this.
+        if !self.has_column("follows", "mangaupdates_series")? {
             // Manga on the pull list: where their chapters and status come
             // from, and the chapters each source lists, by followed name.
             self.conn.execute_batch(
@@ -203,6 +206,23 @@ impl Database {
                  );",
             )?;
         }
+        // Pages marked as bad, and every page's fingerprint, kept until its
+        // comic changes, so finding bad pages again is quick. Created every
+        // time rather than as a numbered step, as they're new tables only.
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS bad_pages (
+                 id          INTEGER PRIMARY KEY,
+                 fingerprint BLOB NOT NULL,
+                 label       TEXT NOT NULL,
+                 thumbnail   BLOB NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS page_fingerprints (
+                 path     TEXT PRIMARY KEY,
+                 size     INTEGER NOT NULL,
+                 modified INTEGER NOT NULL,
+                 pages    BLOB NOT NULL
+             );",
+        )?;
         // Never lower the version: a newer build may have upgraded the database.
         if version < SCHEMA_VERSION {
             self.conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -554,6 +574,60 @@ impl Database {
         Ok(())
     }
 
+    // ----- bad pages -----
+
+    /// The bad page list, oldest first.
+    pub fn bad_pages(&self) -> Result<Vec<BadPage>> {
+        let mut stmt = self.conn.prepare("SELECT id, fingerprint, label, thumbnail FROM bad_pages ORDER BY id")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, String>(2)?, r.get::<_, Vec<u8>>(3)?))
+        })?;
+        let mut pages = Vec::new();
+        for row in rows {
+            let (id, fingerprint, label, thumbnail) = row?;
+            // Only a newer build could have written one this can't read.
+            if let Some(fingerprint) = Fingerprint::from_bytes(&fingerprint) {
+                pages.push(BadPage { id, fingerprint, label, thumbnail });
+            }
+        }
+        Ok(pages)
+    }
+
+    pub fn add_bad_page(&self, page: &NewBadPage) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO bad_pages (fingerprint, label, thumbnail) VALUES (?1, ?2, ?3)",
+            params![page.fingerprint.to_bytes().as_slice(), page.label, page.thumbnail],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_bad_page(&self, id: i64) -> Result<()> {
+        self.conn.execute("DELETE FROM bad_pages WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// The fingerprints of a comic's pages, if they were taken of the
+    /// file as it is now.
+    pub fn page_fingerprints(&self, path: &Path, stamp: FileStamp) -> Result<Option<Vec<PageFingerprint>>> {
+        let pages: Option<Vec<u8>> = self
+            .conn
+            .query_row(
+                "SELECT pages FROM page_fingerprints WHERE path = ?1 AND size = ?2 AND modified = ?3",
+                params![path_str(path)?, stamp.0 as i64, stamp.1],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(pages.as_deref().and_then(bad_pages::decode_pages))
+    }
+
+    pub fn set_page_fingerprints(&self, path: &Path, stamp: FileStamp, pages: &[PageFingerprint]) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO page_fingerprints (path, size, modified, pages) VALUES (?1, ?2, ?3, ?4)",
+            params![path_str(path)?, stamp.0 as i64, stamp.1, bad_pages::encode_pages(pages)],
+        )?;
+        Ok(())
+    }
+
     // ----- comics -----
 
     pub fn all_comics(&self) -> Result<Vec<ComicRecord>> {
@@ -696,6 +770,51 @@ mod tests {
     fn record(path: &str, added: i64) -> ComicRecord {
         let summary = Summary { format: Format::Cbz, page_count: 1, recompressible_pages: 1, comic_info: None };
         ComicRecord::from_summary(PathBuf::from(path), 1, 1, added, summary)
+    }
+
+    #[test]
+    fn adds_the_manga_columns_to_a_database_that_skipped_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.db");
+        Database::open(&path).unwrap();
+        // As a test build of finding bad pages left it: version 12, without them.
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE follows DROP COLUMN mangaupdates_series;
+             ALTER TABLE follows DROP COLUMN mangaupdates_url;
+             ALTER TABLE follows DROP COLUMN anilist_id;
+             ALTER TABLE follows DROP COLUMN manga_cover;
+             ALTER TABLE follows DROP COLUMN manga_status;
+             ALTER TABLE follows DROP COLUMN manga_status_checked;
+             DROP TABLE manga_chapters;",
+        )
+        .unwrap();
+        drop(conn);
+
+        let db = Database::open(&path).unwrap();
+        assert!(db.has_column("follows", "mangaupdates_series").unwrap());
+        assert!(db.has_column("manga_chapters", "note").unwrap());
+    }
+
+    #[test]
+    fn keeps_bad_pages_and_page_fingerprints() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("library.db")).unwrap();
+        let image = image::DynamicImage::new_rgb8(30, 45);
+        let fingerprint = Fingerprint::of(&image);
+        let new = NewBadPage { fingerprint, label: "Saga 001.cbz, page 24".into(), thumbnail: vec![1, 2, 3] };
+        db.add_bad_page(&new).unwrap();
+        let pages = db.bad_pages().unwrap();
+        assert_eq!(pages.len(), 1);
+        assert_eq!((pages[0].fingerprint, pages[0].label.as_str(), pages[0].thumbnail.as_slice()), (fingerprint, "Saga 001.cbz, page 24", &[1u8, 2, 3][..]));
+        db.remove_bad_page(pages[0].id).unwrap();
+        assert!(db.bad_pages().unwrap().is_empty());
+
+        let path = Path::new("/comics/Saga 001.cbz");
+        let fingerprints = vec![PageFingerprint { name: "01.jpg".into(), fingerprint: Some(fingerprint) }];
+        db.set_page_fingerprints(path, (100, 5), &fingerprints).unwrap();
+        assert_eq!(db.page_fingerprints(path, (100, 5)).unwrap(), Some(fingerprints));
+        assert_eq!(db.page_fingerprints(path, (101, 5)).unwrap(), None, "the comic has changed since");
     }
 
     #[test]

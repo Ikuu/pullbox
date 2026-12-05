@@ -40,6 +40,8 @@ pub enum TreeAction {
     Stats(Option<PathBuf>),
     /// Look for damaged archives, bad pages and junk in a folder, or the whole library.
     CheckArchives(Option<PathBuf>),
+    /// Look for pages like the ones on the bad page list in a folder, or the whole library.
+    FindBadPages(Option<PathBuf>),
     /// Organise the manga in a folder into story arcs.
     StoryArcs(PathBuf),
     RemoveRoot(PathBuf),
@@ -161,6 +163,10 @@ impl FolderTree {
                 }
                 if ui.add(icons::button("checkmark", "", "Check Archives…")).clicked() {
                     action = Some(TreeAction::CheckArchives(None));
+                    ui.close();
+                }
+                if ui.add(icons::button("edit-find", "", "Find Bad Pages…")).clicked() {
+                    action = Some(TreeAction::FindBadPages(None));
                     ui.close();
                 }
                 if ui.add(icons::button("office-chart-bar", "", "Library Stats…")).clicked() {
@@ -325,6 +331,10 @@ fn show_node(
             }
             if ui.add(icons::button("checkmark", "", "Check Archives…")).clicked() {
                 *action = Some(TreeAction::CheckArchives(Some(node.path.clone())));
+                ui.close();
+            }
+            if ui.add(icons::button("edit-find", "", "Find Bad Pages…")).clicked() {
+                *action = Some(TreeAction::FindBadPages(Some(node.path.clone())));
                 ui.close();
             }
             if ui.add(icons::button("office-chart-bar", "", "Stats…")).clicked() {

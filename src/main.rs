@@ -1,6 +1,7 @@
 mod anilist;
 mod app;
 mod archive;
+mod bad_pages;
 mod comicinfo;
 mod comicvine;
 mod convert;

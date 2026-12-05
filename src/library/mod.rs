@@ -9,8 +9,8 @@ pub mod series_check;
 pub mod stats;
 pub mod story_arcs;
 
-pub use db::Database;
-pub use model::{ComicRecord, LibraryKind, Root, kind_of};
+pub use db::{Database, FileStamp};
+pub use model::{ComicRecord, LibraryKind, Root, file_stamp, kind_of};
 
 use std::path::PathBuf;
 

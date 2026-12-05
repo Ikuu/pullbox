@@ -1,5 +1,7 @@
 //! The page editor: a comic's pages as thumbnails, to remove pages (scanner
-//! credits, adverts), choose the cover and change their order.
+//! credits, adverts), choose the cover and change their order. Pages can be
+//! added to the bad page list, and ones that look like a page on it are
+//! marked.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -11,9 +13,11 @@ use egui::{Align2, Color32, Rect, RichText, Sense, Stroke, TextStyle, Vec2, pos2
 
 use super::widgets::{loading, paint_badge};
 use crate::archive::{self, CbzReader};
+use crate::bad_pages::{self, BadPage, Fingerprint, NewBadPage};
 use crate::theme;
 
-/// Thumbnails are decoded at twice their size, for HiDPI screens.
+/// Thumbnails are decoded at twice their size, for HiDPI screens, which is
+/// also the size bad pages are fingerprinted at.
 const TILE: Vec2 = vec2(112.0, 168.0);
 const CAPTION_HEIGHT: f32 = 20.0;
 const TILE_GAP: f32 = 12.0;
@@ -26,15 +30,32 @@ pub enum PageEditorOutcome {
     /// Keep these pages, in this order; the first is the cover.
     Save { path: PathBuf, pages: Vec<String> },
     Cancel,
+    /// Add these pages to the bad page list. `errors` says which pages
+    /// couldn't be added, and why.
+    MarkBad { pages: Vec<NewBadPage>, errors: Vec<String> },
 }
 
 struct Page {
     name: String,
     removed: bool,
+    /// The bad page it looks like, if any.
+    bad: Option<i64>,
+}
+
+impl Page {
+    fn new(name: &str) -> Self {
+        Self { name: name.to_owned(), removed: false, bad: None }
+    }
 }
 
 /// A decoded image for a page, or `None` if it couldn't be decoded.
 type Loaded = (String, Option<egui::ColorImage>);
+
+/// A page's thumbnail and fingerprint, or `None` if it couldn't be decoded.
+type LoadedThumbnail = (String, Option<(egui::ColorImage, Fingerprint)>);
+
+/// A page read to be added to the bad page list, or why it couldn't be.
+type Marked = Result<NewBadPage, String>;
 
 pub struct PageEditor {
     path: PathBuf,
@@ -45,7 +66,19 @@ pub struct PageEditor {
     /// selects from.
     focus: Option<String>,
     thumbnails: HashMap<String, Option<egui::TextureHandle>>,
-    thumbnail_results: Receiver<Loaded>,
+    thumbnail_results: Receiver<LoadedThumbnail>,
+    /// What each page looks like, from its thumbnail.
+    fingerprints: HashMap<String, Fingerprint>,
+    /// The bad page list.
+    known: Vec<BadPage>,
+    /// Remove pages that look like bad pages as soon as they're seen.
+    remove_bad: bool,
+    /// Pages being added to the bad page list, read in the background.
+    marking: usize,
+    marked: (Sender<Marked>, Receiver<Marked>),
+    /// Pages read and ready to be added, and those that couldn't be.
+    marked_pages: Vec<NewBadPage>,
+    marked_errors: Vec<String>,
     previews: HashMap<String, Option<egui::TextureHandle>>,
     /// Previews being decoded.
     previews_loading: HashSet<String>,
@@ -63,7 +96,9 @@ impl Drop for PageEditor {
 }
 
 impl PageEditor {
-    pub fn open(path: &Path, ctx: &egui::Context) -> anyhow::Result<Self> {
+    /// Opens the comic at `path`. `known` is the bad page list; pages that
+    /// look like one are marked, and removed too if `remove_bad`.
+    pub fn open(path: &Path, ctx: &egui::Context, known: Vec<BadPage>, remove_bad: bool) -> anyhow::Result<Self> {
         let names = archive::page_names(path)?;
         if names.is_empty() {
             anyhow::bail!("{} has no pages", path.display());
@@ -73,12 +108,19 @@ impl PageEditor {
         let (preview_requests, preview_results) = channel();
         Ok(Self {
             path: path.to_path_buf(),
-            pages: names.iter().map(|name| Page { name: name.clone(), removed: false }).collect(),
+            pages: names.iter().map(|name| Page::new(name)).collect(),
             original: names,
             selected: HashSet::new(),
             focus: None,
             thumbnails: HashMap::new(),
             thumbnail_results,
+            fingerprints: HashMap::new(),
+            known,
+            remove_bad,
+            marking: 0,
+            marked: channel(),
+            marked_pages: Vec::new(),
+            marked_errors: Vec::new(),
             previews: HashMap::new(),
             previews_loading: HashSet::new(),
             preview_results,
@@ -136,7 +178,25 @@ impl PageEditor {
         if modal.should_close() && !self.has_changes() {
             return Some(PageEditorOutcome::Cancel);
         }
+        if modal.inner.is_none() && self.marking == 0 && !(self.marked_pages.is_empty() && self.marked_errors.is_empty()) {
+            let pages = std::mem::take(&mut self.marked_pages);
+            let errors = std::mem::take(&mut self.marked_errors);
+            return Some(PageEditorOutcome::MarkBad { pages, errors });
+        }
         modal.inner
+    }
+
+    /// Replaces the bad page list, e.g. once pages have been added to it.
+    pub fn set_known(&mut self, known: Vec<BadPage>) {
+        self.known = known;
+        self.rematch();
+    }
+
+    /// Notes which pages look like bad pages.
+    fn rematch(&mut self) {
+        for page in &mut self.pages {
+            page.bad = self.fingerprints.get(&page.name).and_then(|f| bad_pages::best_match(&self.known, f)).map(|b| b.id);
+        }
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
@@ -144,9 +204,25 @@ impl PageEditor {
             let texture = image.map(|image| ctx.load_texture(format!("page:{name}"), image, Default::default()));
             (name, texture)
         };
-        while let Ok(loaded) = self.thumbnail_results.try_recv() {
-            let (name, texture) = load(ctx, loaded);
+        while let Ok((name, loaded)) = self.thumbnail_results.try_recv() {
+            let (image, fingerprint) = loaded.unzip();
+            if let Some(fingerprint) = fingerprint {
+                let bad = bad_pages::best_match(&self.known, &fingerprint).map(|b| b.id);
+                if let Some(page) = self.pages.iter_mut().find(|p| p.name == name) {
+                    page.bad = bad;
+                    page.removed |= bad.is_some() && self.remove_bad;
+                }
+                self.fingerprints.insert(name.clone(), fingerprint);
+            }
+            let (name, texture) = load(ctx, (name, image));
             self.thumbnails.insert(name, texture);
+        }
+        while let Ok(marked) = self.marked.1.try_recv() {
+            self.marking -= 1;
+            match marked {
+                Ok(page) => self.marked_pages.push(page),
+                Err(e) => self.marked_errors.push(e),
+            }
         }
         while let Ok(loaded) = self.preview_results.try_recv() {
             let (name, texture) = load(ctx, loaded);
@@ -182,6 +258,28 @@ impl PageEditor {
                 .clicked()
             {
                 self.toggle_removed();
+            }
+            ui.separator();
+            if ui
+                .add_enabled(selected > 0 && self.marking == 0, egui::Button::new("Mark as Bad"))
+                .on_hover_text(
+                    "Remove the selected pages and add them to the bad page list, \
+                     so Find Bad Pages finds them in other comics",
+                )
+                .clicked()
+            {
+                self.mark_selected_bad(ui.ctx());
+            }
+            let unremoved_bad = self.pages.iter().filter(|p| p.bad.is_some() && !p.removed).count();
+            if ui
+                .add_enabled(unremoved_bad > 0, egui::Button::new("Remove Bad Pages"))
+                .on_hover_text("Remove the pages that look like ones on the bad page list")
+                .on_disabled_hover_text("No pages look like ones on the bad page list")
+                .clicked()
+            {
+                for page in self.pages.iter_mut().filter(|p| p.bad.is_some()) {
+                    page.removed = true;
+                }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.weak("Drag pages to reorder them. Ctrl+click or Shift+click selects more than one.");
@@ -238,7 +336,10 @@ impl PageEditor {
         let page = &self.pages[i];
         let (rect, response) = ui.allocate_exact_size(TILE + vec2(0.0, CAPTION_HEIGHT), Sense::click_and_drag());
         response.dnd_set_drag_payload(page.name.clone());
-        let response = response.on_hover_text(&page.name);
+        let response = match page.bad.and_then(|id| self.known.iter().find(|b| b.id == id)) {
+            Some(bad) => response.on_hover_text(format!("{}\nLooks like a bad page marked in {}", page.name, bad.label)),
+            None => response.on_hover_text(&page.name),
+        };
         if !ui.is_rect_visible(rect) {
             return response;
         }
@@ -284,6 +385,10 @@ impl PageEditor {
         if number == Some(1) {
             let pos = image_rect.left_top() + vec2(4.0, 4.0);
             paint_badge(painter, pos, Align2::LEFT_TOP, "Cover", font.clone(), palette.selection_fg, palette.selection_bg);
+        }
+        if page.bad.is_some() {
+            let pos = image_rect.right_top() + vec2(-4.0, 4.0);
+            paint_badge(painter, pos, Align2::RIGHT_TOP, "Bad", font.clone(), palette.selection_fg, palette.negative);
         }
         let (caption, color) = match number {
             Some(n) => (n.to_string(), if selected { visuals.selection.stroke.color } else { visuals.text_color() }),
@@ -334,9 +439,14 @@ impl PageEditor {
             // One line, however long the name: a wrapped name would push the
             // window taller.
             ui.add(egui::Label::new(RichText::new(&page.name).small()).truncate());
-            if page.removed {
-                ui.colored_label(theme::palette().negative, "Will be removed");
-            }
+            // One line at most, for the same reason.
+            let palette = theme::palette();
+            match (page.removed, page.bad.is_some()) {
+                (true, true) => ui.colored_label(palette.negative, "A bad page: will be removed"),
+                (true, false) => ui.colored_label(palette.negative, "Will be removed"),
+                (false, true) => ui.colored_label(palette.neutral, "Looks like a bad page"),
+                (false, false) => return,
+            };
         }
     }
 
@@ -369,7 +479,8 @@ impl PageEditor {
             ui.label(summary);
             // Always there, so the row doesn't change height when it's needed.
             if ui.add_enabled(self.has_changes(), egui::Button::new("Undo All")).clicked() {
-                self.pages = self.original.iter().map(|name| Page { name: name.clone(), removed: false }).collect();
+                self.pages = self.original.iter().map(|name| Page::new(name)).collect();
+                self.rematch();
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let can_save = self.has_changes() && kept > 0;
@@ -433,6 +544,33 @@ impl PageEditor {
         self.focus = Some(name);
     }
 
+    /// Removes the selected pages and reads them in the background to add
+    /// them to the bad page list, apart from ones that already look like a
+    /// page on it.
+    fn mark_selected_bad(&mut self, ctx: &egui::Context) {
+        let mut to_read = Vec::new();
+        for page in self.pages.iter_mut().filter(|p| self.selected.contains(&p.name)) {
+            page.removed = true;
+            if page.bad.is_none() {
+                let number = self.original.iter().position(|n| *n == page.name).map_or(0, |i| i + 1);
+                to_read.push((page.name.clone(), number));
+            }
+        }
+        self.marking += to_read.len();
+        let (path, tx, ctx) = (self.path.clone(), self.marked.0.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let mut reader = CbzReader::open(&path);
+            for (name, number) in to_read {
+                let page = match &mut reader {
+                    Ok(reader) => reader.read(&name).and_then(|bytes| NewBadPage::from_page(&bytes, &path, number)),
+                    Err(e) => Err(anyhow::anyhow!("{e:#}")),
+                };
+                let _ = tx.send(page.map_err(|e| format!("{name}: {e:#}")));
+                ctx.request_repaint();
+            }
+        });
+    }
+
     fn toggle_removed(&mut self) {
         let selected: Vec<&mut Page> = self.pages.iter_mut().filter(|p| self.selected.contains(&p.name)).collect();
         let remove = !selected.iter().all(|p| p.removed);
@@ -483,12 +621,17 @@ fn fit(image: Vec2, area: Rect) -> Rect {
 fn decode(bytes: &[u8], max: u32) -> Option<egui::ColorImage> {
     let image = image::load_from_memory(bytes).ok()?;
     let image = if image.width() > max || image.height() > max { image.thumbnail(max, max) } else { image };
-    let rgba = image.to_rgba8();
-    Some(egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], &rgba))
+    Some(color_image(&image))
 }
 
-/// Loads every page's thumbnail on a few background threads, in page order.
-fn load_thumbnails(path: &Path, names: &[String], ctx: &egui::Context, closed: &Arc<AtomicBool>) -> Receiver<Loaded> {
+fn color_image(image: &image::DynamicImage) -> egui::ColorImage {
+    let rgba = image.to_rgba8();
+    egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], &rgba)
+}
+
+/// Loads every page's thumbnail and fingerprint on a few background
+/// threads, in page order.
+fn load_thumbnails(path: &Path, names: &[String], ctx: &egui::Context, closed: &Arc<AtomicBool>) -> Receiver<LoadedThumbnail> {
     let (tx, rx) = channel();
     let names: Arc<[String]> = names.into();
     for worker in 0..LOADER_THREADS {
@@ -500,9 +643,12 @@ fn load_thumbnails(path: &Path, names: &[String], ctx: &egui::Context, closed: &
                     return;
                 }
                 let bytes = reader.as_mut().and_then(|r| r.read(name).ok());
-                let size = (TILE.y * 2.0) as u32;
-                let image = bytes.and_then(|b| decode(&b, size));
-                if tx.send((name.clone(), image)).is_err() {
+                let image = bytes.and_then(|b| image::load_from_memory(&b).ok());
+                let loaded = image.map(|image| {
+                    let fingerprint = Fingerprint::of(&image);
+                    (color_image(&bad_pages::shrink(&image)), fingerprint)
+                });
+                if tx.send((name.clone(), loaded)).is_err() {
                     return;
                 }
                 ctx.request_repaint();
@@ -521,12 +667,19 @@ mod tests {
         let (preview_requests, preview_results) = channel();
         PageEditor {
             path: PathBuf::from("test.cbz"),
-            pages: names.iter().map(|n| Page { name: (*n).to_owned(), removed: false }).collect(),
+            pages: names.iter().map(|n| Page::new(n)).collect(),
             original: names.iter().map(|n| (*n).to_owned()).collect(),
             selected: HashSet::new(),
             focus: None,
             thumbnails: HashMap::new(),
             thumbnail_results,
+            fingerprints: HashMap::new(),
+            known: Vec::new(),
+            remove_bad: false,
+            marking: 0,
+            marked: channel(),
+            marked_pages: Vec::new(),
+            marked_errors: Vec::new(),
             previews: HashMap::new(),
             previews_loading: HashSet::new(),
             preview_results,
@@ -617,6 +770,19 @@ mod tests {
         e.previews.clear();
         e.previews_loading.insert(long.to_owned());
         assert_eq!(window_rect(&ctx, &mut e), nothing_picked, "a preview loading");
+    }
+
+    #[test]
+    fn marks_pages_that_look_like_bad_pages() {
+        let mut e = editor(&["cover", "p1", "credits"]);
+        let credits = Fingerprint::of(&image::DynamicImage::new_rgb8(30, 45));
+        e.fingerprints.insert("credits".into(), credits);
+        e.set_known(vec![BadPage { id: 7, fingerprint: credits, label: String::new(), thumbnail: Vec::new() }]);
+        assert_eq!(e.pages.iter().map(|p| p.bad).collect::<Vec<_>>(), [None, None, Some(7)]);
+        assert!(!e.has_changes(), "marked, but not removed");
+
+        e.set_known(Vec::new());
+        assert!(e.pages.iter().all(|p| p.bad.is_none()), "forgotten");
     }
 
     #[test]
