@@ -34,6 +34,10 @@ pub struct Series {
     pub title: String,
     pub url: String,
     pub cover: Option<String>,
+    /// The year it started, as MangaUpdates has it; maybe empty.
+    pub year: String,
+    /// "Manga", "Manhwa", "Novel", …
+    pub kind: String,
 }
 
 /// A chapter released by a group.
@@ -90,6 +94,9 @@ struct SeriesRecord {
     /// "Manga", "Manhwa", "Novel", …
     #[serde(default, rename = "type")]
     kind: String,
+    /// Sometimes null.
+    #[serde(default)]
+    year: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -156,6 +163,13 @@ impl Client {
             results.extend(found.results);
         }
         Ok(close_match(&results, names))
+    }
+
+    /// The series MangaUpdates finds for `name`, most relevant first, for
+    /// choosing one by hand.
+    pub fn search(&mut self, name: &str) -> Result<Vec<Series>> {
+        let found: SearchResponse = self.post("/series/search", serde_json::json!({ "search": name, "perpage": 25 }))?;
+        Ok(found.results.iter().map(series).collect())
     }
 
     /// A series' newest releases, newest first.
@@ -252,6 +266,8 @@ fn series(found: &SearchResult) -> Series {
         title: record.title.clone(),
         url: record.url.clone(),
         cover: record.image.as_ref().and_then(|i| i.url.as_ref()?.original.clone()).filter(|u| !u.is_empty()),
+        year: record.year.clone().unwrap_or_default(),
+        kind: record.kind.clone(),
     }
 }
 
@@ -288,6 +304,7 @@ mod tests {
         let series = best_match(&found.results, "Kingdom").unwrap();
         assert_eq!(series.id, 4324727424, "the manga, not the novel");
         assert_eq!(series.cover.as_deref(), Some("https://cdn.mangaupdates.com/image/i535934.jpg"));
+        assert_eq!((series.year.as_str(), series.kind.as_str()), ("2006", "Manga"));
         // An English name finds the series under its Japanese title.
         assert_eq!(best_match(&found.results, "Gold Kingdom & Water Kingdom").map(|s| s.id), Some(5));
         assert_eq!(best_match(&found.results, "Kingdom Hearts"), None);

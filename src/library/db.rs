@@ -19,7 +19,7 @@ use crate::metron;
 const COMIC_DATA_TABLES: [&str; 5] = ["collects", "original_sizes", "metron_collects", "page_fingerprints", "to_tidy"];
 
 /// Bump when the schema changes and add a step to `migrate`.
-const SCHEMA_VERSION: i32 = 14;
+const SCHEMA_VERSION: i32 = 15;
 
 pub struct Database {
     conn: Connection,
@@ -237,6 +237,11 @@ impl Database {
             // added before this count as scanned.
             self.conn.execute_batch("ALTER TABLE roots ADD COLUMN scanned INTEGER NOT NULL DEFAULT 1;")?;
         }
+        if version < 15 && !self.has_column("follows", "mangaupdates_title")? {
+            // A followed manga's title on MangaUpdates, to show which series
+            // its chapters come from.
+            self.conn.execute_batch("ALTER TABLE follows ADD COLUMN mangaupdates_title TEXT NOT NULL DEFAULT '';")?;
+        }
         // Comics that turned up since their library folder was first
         // scanned and haven't been tidied up yet. A new table only.
         self.conn.execute_batch("CREATE TABLE IF NOT EXISTS to_tidy (path TEXT PRIMARY KEY);")?;
@@ -408,7 +413,8 @@ impl Database {
     pub fn follows(&self) -> Result<Vec<Follow>> {
         let mut stmt = self.conn.prepare(
             "SELECT series, cv_volume, cv_name, checked, metron_series, metron_status, metron_type, metron_checked,
-                    mangaupdates_series, mangaupdates_url, anilist_id, manga_cover, manga_status, manga_status_checked
+                    mangaupdates_series, mangaupdates_url, anilist_id, manga_cover, manga_status, manga_status_checked,
+                    mangaupdates_title
              FROM follows ORDER BY series",
         )?;
         let follows = stmt
@@ -427,6 +433,7 @@ impl Database {
                     manga: MangaSeries {
                         mangaupdates: r.get::<_, Option<i64>>(8)?.map(|id| id as u64),
                         mangaupdates_url: r.get(9)?,
+                        mangaupdates_title: r.get(14)?,
                         anilist: r.get::<_, Option<i64>>(10)?.map(|id| id as u64),
                         cover: r.get(11)?,
                         status: r.get(12)?,
@@ -464,7 +471,7 @@ impl Database {
     pub fn set_follow_manga(&self, key: &SeriesKey, manga: &MangaSeries) -> Result<()> {
         self.conn.execute(
             "UPDATE follows SET mangaupdates_series = ?2, mangaupdates_url = ?3, anilist_id = ?4, manga_cover = ?5,
-                    manga_status = ?6, manga_status_checked = ?7
+                    manga_status = ?6, manga_status_checked = ?7, mangaupdates_title = ?8
              WHERE series = ?1",
             params![
                 key.series,
@@ -473,8 +480,24 @@ impl Database {
                 manga.anilist.map(|id| id as i64),
                 manga.cover,
                 manga.status,
-                manga.status_checked
+                manga.status_checked,
+                manga.mangaupdates_title
             ],
+        )?;
+        Ok(())
+    }
+
+    /// Follows a manga's chapters on the MangaUpdates series chosen for it,
+    /// forgetting those of the one it had, and marks it to be checked again.
+    pub fn choose_mangaupdates(&self, key: &SeriesKey, id: u64, url: &str, title: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE follows SET mangaupdates_series = ?2, mangaupdates_url = ?3, mangaupdates_title = ?4, checked = NULL
+             WHERE series = ?1",
+            params![key.series, id as i64, url, title],
+        )?;
+        self.conn.execute(
+            "DELETE FROM manga_chapters WHERE series = ?1 AND source = ?2",
+            params![key.series, crate::library::pull_list::MANGAUPDATES],
         )?;
         Ok(())
     }
@@ -1050,6 +1073,35 @@ mod tests {
 
         let db = Database::open(&path).unwrap();
         assert_eq!(db.added(Path::new("/lib/a.cbz")).unwrap(), Some(100));
+    }
+
+    #[test]
+    fn a_chosen_mangaupdates_series_replaces_the_one_found() {
+        use crate::library::pull_list::{MANGAUPDATES, MangaChapter, SUWAYOMI};
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(&dir.path().join("library.db")).unwrap();
+        let key = SeriesKey { series: "Kingdom".into() };
+        db.follow(&key).unwrap();
+        let found = MangaSeries { mangaupdates: Some(1), mangaupdates_title: "Kingdom Hearts".into(), ..MangaSeries::default() };
+        db.set_follow_manga(&key, &found).unwrap();
+        db.set_follow_checked(&key, 100).unwrap();
+        let chapter = |source: &str| MangaChapter {
+            source: source.into(),
+            number: "1".into(),
+            released: None,
+            url: String::new(),
+            note: String::new(),
+        };
+        db.save_manga_chapters(&key, MANGAUPDATES, &[chapter(MANGAUPDATES)]).unwrap();
+        db.save_manga_chapters(&key, SUWAYOMI, &[chapter(SUWAYOMI)]).unwrap();
+
+        db.choose_mangaupdates(&key, 2, "https://www.mangaupdates.com/series/x/kingdom", "Kingdom").unwrap();
+        let follow = &db.follows().unwrap()[0];
+        assert_eq!((follow.manga.mangaupdates, follow.manga.mangaupdates_title.as_str()), (Some(2), "Kingdom"));
+        assert_eq!(follow.checked, None, "to be checked again");
+        // Only the old series' chapters are forgotten.
+        let chapters = &db.manga_chapters().unwrap()["Kingdom"];
+        assert_eq!(chapters.iter().map(|c| c.source.as_str()).collect::<Vec<_>>(), [SUWAYOMI]);
     }
 
     #[test]

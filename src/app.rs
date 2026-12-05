@@ -234,6 +234,13 @@ impl PullboxApp {
         if let Err(e) = result {
             return self.report_error(Err(e));
         }
+        // Which MangaUpdates series a manga follows is chosen in the Pull List.
+        if follow && pull_list::manga_series(&self.comics, &self.roots).contains(series) {
+            self.open_pull_list(ctx);
+            if let Some(view) = &mut self.pull_list {
+                view.pick_manga(series.clone(), true);
+            }
+        }
         if let Some(view) = &mut self.pull_list {
             let changed = view.follows_changed(&self.db, ctx);
             self.report_error(changed);

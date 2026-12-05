@@ -294,6 +294,7 @@ fn mangaupdates_chapters(
             info.mangaupdates = Some(series.as_ref().map_or(0, |s| s.id));
             if let Some(series) = series {
                 info.mangaupdates_url = series.url;
+                info.mangaupdates_title = series.title;
                 if info.cover.is_empty() {
                     info.cover = series.cover.unwrap_or_default();
                 }

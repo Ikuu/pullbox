@@ -14,6 +14,7 @@ pub mod errors_dialog;
 pub mod folder_tree;
 pub mod health_dialog;
 pub mod info_editor;
+pub mod manga_picker;
 pub mod metron_fill_dialog;
 pub mod page_editor;
 pub mod progress_bar;

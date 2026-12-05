@@ -5,6 +5,14 @@ section as its GitHub release notes, followed by
 `packaging/release-install.md`. Keep each entry on one line: GitHub shows
 line breaks in release notes as they are.
 
+## Unreleased
+
+### Additions
+- Choose which MangaUpdates series a manga follows: following a manga opens a search of MangaUpdates showing each result's cover, title, year and type, or leave it to match by name. Right-click a manga on the pull list to choose again, and its card says which series it follows
+
+### Changes
+- The pull list no longer shows final order cutoffs ("order by")
+
 ## 0.7.0 – 2026-12-05
 
 ### Additions

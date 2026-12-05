@@ -4,11 +4,12 @@
 //! place of the comics while it's shown, and lives on while the library is
 //! shown instead, so a check carries on in the background.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 
 use egui::{Align2, FontId, RichText, Sense, Vec2, vec2};
 
+use super::manga_picker::{MangaPicker, PickerOutcome};
 use super::widgets::{loading, paint_badge, search_field, section};
 use crate::comicvine::ListedIssue;
 use crate::library::pull_check::{self, CheckEvent, CheckHandle, Logins, Target};
@@ -16,6 +17,7 @@ use crate::library::pull_list::{
     self, Follow, Following, Listings, Owned, Report, SeriesKey, SeriesReport, Suggestion, chapter_value,
 };
 use crate::library::{ComicRecord, Database, LibraryKind, Root};
+use crate::mangaupdates;
 use crate::theme;
 use crate::thumbnails::Thumbnails;
 use crate::util::{format_day, format_month, natural_cmp, now_secs, today};
@@ -74,6 +76,15 @@ pub struct PullListView {
     failures: HashMap<SeriesKey, String>,
     error: Option<String>,
     choosing: Option<Choosing>,
+    /// Manga waiting to have their MangaUpdates series chosen, and whether
+    /// each was just followed. They aren't checked until then.
+    to_pick: VecDeque<(SeriesKey, bool)>,
+    picker: Option<MangaPicker>,
+    /// A MangaUpdates series chosen while a check was running, saved once
+    /// it finishes so the check doesn't write over it.
+    chosen: Option<(SeriesKey, mangaupdates::Series)>,
+    /// Series followed while choosing were left to check afterwards.
+    check_after_picking: bool,
 }
 
 impl PullListView {
@@ -106,6 +117,10 @@ impl PullListView {
             failures: HashMap::new(),
             error: None,
             choosing: None,
+            to_pick: VecDeque::new(),
+            picker: None,
+            chosen: None,
+            check_after_picking: false,
         };
         view.reload(db)?;
 
@@ -181,6 +196,7 @@ impl PullListView {
             .follows
             .iter()
             .filter(|f| !only_unchecked || f.checked.is_none())
+            .filter(|f| !self.awaiting_pick(&f.key))
             .map(|follow| Target {
                 follow: follow.clone(),
                 comics: self.tagged_comics(&follow.key),
@@ -198,6 +214,57 @@ impl PullListView {
         self.source_errors.clear();
         let ctx = ctx.clone();
         self.check = Some(pull_check::spawn(self.db_path.clone(), self.logins.clone(), targets, move || ctx.request_repaint()));
+    }
+
+    /// Asks which MangaUpdates series a followed manga's chapters come
+    /// from: one `new`ly followed, or to change the one it has.
+    pub fn pick_manga(&mut self, key: SeriesKey, new: bool) {
+        if !self.awaiting_pick(&key) {
+            self.to_pick.push_back((key, new));
+        }
+    }
+
+    /// Whether a manga's MangaUpdates series is being chosen.
+    fn awaiting_pick(&self, key: &SeriesKey) -> bool {
+        self.to_pick.iter().any(|(k, _)| k == key)
+            || self.picker.as_ref().is_some_and(|p| &p.key == key)
+            || self.chosen.as_ref().is_some_and(|(k, _)| k == key)
+    }
+
+    /// Shows the MangaUpdates picker for the next manga waiting, saves
+    /// what's chosen when no check is running, then checks what was left.
+    fn pick(&mut self, ctx: &egui::Context, db: &Database) -> Option<PullListOutcome> {
+        if self.picker.is_none()
+            && let Some((key, new)) = self.to_pick.pop_front()
+        {
+            let current = self.follows.iter().find(|f| f.key == key).and_then(|f| f.manga.mangaupdates);
+            self.picker = Some(MangaPicker::new(key, current, new, ctx));
+        }
+        if let Some(picker) = &mut self.picker
+            && let Some(done) = picker.show(ctx)
+        {
+            let key = picker.key.clone();
+            self.picker = None;
+            if let PickerOutcome::Chose(series) = done {
+                self.chosen = Some((key, series));
+            }
+            self.check_after_picking = true;
+        }
+        let mut outcome = None;
+        if self.check.is_none()
+            && let Some((key, series)) = self.chosen.take()
+        {
+            let saved = db.choose_mangaupdates(&key, series.id, &series.url, &series.title).and_then(|()| self.reload(db));
+            if let Err(e) = saved {
+                self.error = Some(format!("{e:#}"));
+            }
+            outcome = Some(PullListOutcome::Changed);
+        }
+        if self.check_after_picking && self.check.is_none() && self.picker.is_none() && self.to_pick.is_empty() && self.chosen.is_none() {
+            self.check_after_picking = false;
+            self.start_check(ctx, true);
+        }
+        outcome
     }
 
     /// Tagged comics in a series, newest first.
@@ -249,7 +316,9 @@ impl PullListView {
     /// Draws the view into the space the comics usually take.
     pub fn show(&mut self, ui: &mut egui::Ui, db: &Database, thumbnails: &mut Thumbnails) -> Option<PullListOutcome> {
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-        if self.choosing.is_some() { self.choose(ui, db) } else { self.list(ui, thumbnails) }
+        let picked = self.pick(&ui.ctx().clone(), db);
+        let shown = if self.choosing.is_some() { self.choose(ui, db) } else { self.list(ui, thumbnails) };
+        shown.or(picked)
     }
 
     // ----- the list -----
@@ -304,7 +373,11 @@ impl PullListView {
         }
         ui.add_space(2.0);
         ui.separator();
-        let shown = egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.list_body(ui, thumbnails));
+        let mut pick = None;
+        let shown = egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.list_body(ui, thumbnails, &mut pick));
+        if let Some(key) = pick {
+            self.pick_manga(key, false);
+        }
         outcome.or(shown.inner)
     }
 
@@ -338,7 +411,8 @@ impl PullListView {
         text
     }
 
-    fn list_body(&self, ui: &mut egui::Ui, thumbnails: &mut Thumbnails) -> Option<PullListOutcome> {
+    /// `pick` is set to a manga whose MangaUpdates series is to be chosen.
+    fn list_body(&self, ui: &mut egui::Ui, thumbnails: &mut Thumbnails, pick: &mut Option<SeriesKey>) -> Option<PullListOutcome> {
         let mut outcome = None;
         let palette = theme::palette();
         let report = &self.report;
@@ -350,7 +424,7 @@ impl PullListView {
             section(ui, &format!("New issues ({})", new.len()));
             card_rows(ui, |ui| {
                 for (key, issue) in new {
-                    issue_card(ui, key, issue, &self.today);
+                    issue_card(ui, key, issue);
                 }
             });
         }
@@ -371,7 +445,7 @@ impl PullListView {
             section(ui, &format!("Coming soon ({})", report.upcoming.len()));
             card_rows(ui, |ui| {
                 for (key, issue) in &report.upcoming {
-                    issue_card(ui, key, issue, &self.today);
+                    issue_card(ui, key, issue);
                 }
             });
         }
@@ -410,7 +484,7 @@ impl PullListView {
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = CARD_GAP;
                     for following in row {
-                        if let Some(o) = self.series_card(ui, following, card_width, thumbnails) {
+                        if let Some(o) = self.series_card(ui, following, card_width, thumbnails, pick) {
                             outcome = Some(o);
                         }
                     }
@@ -445,12 +519,30 @@ impl PullListView {
     /// A followed series: its cover beside its name and where the library
     /// is up to, with every new, upcoming and missing issue. The cover is of
     /// the newest issue out: from the library if it's there, else from
-    /// ComicVine. Clicking it shows the newest comic in the library.
-    fn series_card(&self, ui: &mut egui::Ui, following: &Following, width: f32, thumbnails: &mut Thumbnails) -> Option<PullListOutcome> {
+    /// ComicVine. Clicking it shows the newest comic in the library. A
+    /// manga's says which MangaUpdates series it follows, and right-clicking
+    /// it sets `pick` to choose another.
+    fn series_card(
+        &self,
+        ui: &mut egui::Ui,
+        following: &Following,
+        width: f32,
+        thumbnails: &mut Thumbnails,
+        pick: &mut Option<SeriesKey>,
+    ) -> Option<PullListOutcome> {
         let newest_comic = self.newest_comic(following);
         let missing_newest = following.newest_out.as_ref().filter(|out| following.newest_owned.as_ref().is_none_or(|o| o.id != out.id));
         let failed = self.failures.contains_key(&following.key);
-        let (headline, color, details) = following_status(following, failed, &self.today);
+        let (headline, color, mut details) = following_status(following, failed, &self.today);
+        let follow = self.follows.iter().find(|f| f.key == following.key);
+        let manga = following.manga.then(|| follow.map(|f| &f.manga)).flatten();
+        if let Some(manga) = manga {
+            match (manga.mangaupdates, manga.mangaupdates_title.as_str()) {
+                (Some(0), _) => details.push("Not found on MangaUpdates".to_owned()),
+                (Some(_), "") | (None, _) => {}
+                (Some(_), title) => details.push(format!("MangaUpdates: {title}")),
+            }
+        }
 
         let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
         let margin = 10.0;
@@ -498,7 +590,18 @@ impl PullListView {
             let fill = ui.visuals().widgets.hovered.weak_bg_fill;
             ui.painter().set(background, egui::epaint::RectShape::filled(rect, 6.0, fill));
         }
+        if manga.is_some() {
+            response.context_menu(|ui| {
+                if ui.button("Choose MangaUpdates Series…").clicked() {
+                    *pick = Some(following.key.clone());
+                    ui.close();
+                }
+            });
+        }
         let mut hover = following.key.label();
+        if manga.is_some() {
+            hover += "\nRight-click to choose which MangaUpdates series it follows";
+        }
         if let Some(newest) = missing_newest.filter(|i| i.cover_url().is_some()) {
             hover += &format!("\nCover of #{}, which you don't have yet", newest.issue_number);
         }
@@ -637,8 +740,13 @@ impl PullListView {
 
     fn save_follows(&mut self, db: &Database, picked: &HashSet<SeriesKey>) -> anyhow::Result<()> {
         let followed: HashSet<SeriesKey> = self.follows.iter().map(|f| f.key.clone()).collect();
-        for key in picked.difference(&followed) {
+        let mut added: Vec<&SeriesKey> = picked.difference(&followed).collect();
+        added.sort();
+        for key in added {
             db.follow(key)?;
+            if self.manga.contains(key) {
+                self.pick_manga(key.clone(), true);
+            }
         }
         for key in followed.difference(picked) {
             db.unfollow(key)?;
@@ -677,25 +785,21 @@ fn card_rows(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     });
 }
 
-/// An issue as its cover, series and number, release date, and (from
-/// Metron) its order cutoff while that's still to come, and price.
+/// An issue as its cover, series and number, release date and (from
+/// Metron) price.
 /// Clicking it opens its ComicVine page.
-fn issue_card(ui: &mut egui::Ui, key: &SeriesKey, issue: &ListedIssue, today: &str) {
+fn issue_card(ui: &mut egui::Ui, key: &SeriesKey, issue: &ListedIssue) {
     let title = format!("{} #{}", key.label(), issue.issue_number);
     let date = match release(issue) {
         Some(date) => format!("Out {}", format_day(&date)),
         None => "Date not announced".to_owned(),
     };
     let name = issue.name.as_deref().map(str::trim).filter(|n| !n.is_empty());
-    let mut hover = match name {
+    let hover = match name {
         Some(name) => format!("{title}: {name}"),
         None => title.clone(),
     };
     let mut lines = vec![date];
-    if let Some(foc) = order_by(issue, today) {
-        lines.push(format!("Order by {}", format_day(foc)));
-        hover += &format!("\nFinal order cutoff {}: the last day to order it from a shop", format_day(foc));
-    }
     if let Some(price) = &issue.price {
         lines.push(price.clone());
     }
@@ -810,11 +914,6 @@ fn paint_cover(ui: &egui::Ui, rect: egui::Rect, image: Option<egui::Image>, plac
     }
 }
 
-/// An issue's final order cutoff, if it's still to come.
-fn order_by<'a>(issue: &'a ListedIssue, today: &str) -> Option<&'a str> {
-    issue.foc_date.as_deref().filter(|foc| *foc >= today)
-}
-
 /// When an issue goes on sale: its store date, else its cover date.
 fn release(issue: &ListedIssue) -> Option<String> {
     issue.store_date.clone().or(issue.cover_date.clone())
@@ -833,10 +932,7 @@ fn following_status(following: &Following, failed: bool, today: &str) -> (String
         return ("Not checked yet".to_owned(), None, Vec::new());
     }
     let dated = |issue: &ListedIssue| match release(issue).as_deref().map(format_day) {
-        Some(date) => match order_by(issue, today) {
-            Some(foc) => format!("#{}, {date} (order by {})", issue.issue_number, format_day(foc)),
-            None => format!("#{}, {date}", issue.issue_number),
-        },
+        Some(date) => format!("#{}, {date}", issue.issue_number),
         // A manga's chapters come out without being announced first.
         None if following.manga => format!("#{}", issue.issue_number),
         None => format!("#{}, date not announced", issue.issue_number),

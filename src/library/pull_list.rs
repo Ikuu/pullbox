@@ -50,6 +50,8 @@ pub struct MangaSeries {
     pub mangaupdates: Option<u64>,
     /// Its page on MangaUpdates.
     pub mangaupdates_url: String,
+    /// Its title on MangaUpdates; empty if not known.
+    pub mangaupdates_title: String,
     /// Its AniList entry, likewise.
     pub anilist: Option<u64>,
     /// A picture of its cover, from AniList or MangaUpdates.
