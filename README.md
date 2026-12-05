@@ -16,11 +16,11 @@ A desktop app for managing, tagging and compressing CBZ/CBR comic libraries.
 - **Recently Added**: the newest comics in the library, newest first. How far
   back it looks is set in Settings (30 days by default).
 - **Series check**: finds missing issues, issues you have more than once and
-  identical files, for the whole library (File menu) or one folder (right-click
+  identical files, for the whole library (Tools menu) or one folder (right-click
   it). Trades count for the issues they collect, read from "Collects …" in their
   summary or entered by you.
 - **Pull list**: follow the series you're reading (**Pull List** in the
-  sidebar or File menu; the first time, series with an issue from the last six
+  sidebar or View menu; the first time, series with an issue from the last six
   months are offered) and Pullbox checks ComicVine for issues you don't have:
   new ones since your latest, ones coming soon, and gaps in your run. It
   takes the place of the comics while it's shown; pick a folder to go back.
@@ -50,7 +50,7 @@ A desktop app for managing, tagging and compressing CBZ/CBR comic libraries.
   you're partway through shows how far behind you are.
 - **Library stats**: total size, space saved by compression, untagged
   comics, and size by format, series and publisher, for the whole library
-  (File menu) or one folder (right-click it). Savings are only known for comics
+  (Tools menu) or one folder (right-click it). Savings are only known for comics
   compressed since the stats were added.
 - **Details pane**: the selected comic's cover, credits and summary, or a
   summary of several selected comics. Toggle it with the Details button.
@@ -91,7 +91,7 @@ A desktop app for managing, tagging and compressing CBZ/CBR comic libraries.
   kept in step.
 - **Check Archives**: finds comics that can't be read, pages that are empty or
   aren't images, junk files (`Thumbs.db`, `__MACOSX`, `.nfo`, web links) and a
-  wrong page count, for the whole library (File menu) or one folder
+  wrong page count, for the whole library (Tools menu) or one folder
   (right-click it). Junk and page counts can be fixed from the window. A full
   check also reads every page to find damage anywhere in a file.
 - **Convert to CBZ**: repack CBR (RAR) comics as CBZ.

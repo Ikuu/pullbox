@@ -1009,45 +1009,20 @@ impl PullboxApp {
 
     // ----- layout -----
 
-    fn menu_bar(&mut self, ui: &mut egui::Ui) {
+    /// File, Comic, View, Tools and Help menus. Returns an action on the
+    /// selected comics, if one was picked.
+    fn menu_bar(&mut self, ui: &mut egui::Ui) -> Option<ComicAction> {
+        let mut action = None;
         egui::MenuBar::new().ui(ui, |ui| {
-            ui.menu_button("File", |ui| {
-                if ui.add(icons::button("folder-new", "", "Add Library Folder…")).clicked() {
+            ui.menu_button("File", |ui| self.file_menu(ui));
+            ui.menu_button("Comic", |ui| {
+                action = self.comic_menu(ui);
+                if action.is_some() {
                     ui.close();
-                    self.add_folder();
-                }
-                let can_scan = self.scan.is_none() && !self.roots.is_empty();
-                if ui.add_enabled(can_scan, icons::button("view-refresh", "", "Refresh Library")).clicked() {
-                    ui.close();
-                    self.start_scan(ui.ctx());
-                }
-                let can_check = !self.comics.is_empty();
-                if ui.add_enabled(can_check, icons::button("view-statistics", "", "Check Series…")).clicked() {
-                    ui.close();
-                    self.open_series_check(ui.ctx(), None);
-                }
-                if ui.add_enabled(can_check, icons::button("bookmarks", "", "Pull List")).clicked() {
-                    ui.close();
-                    self.open_pull_list(ui.ctx());
-                }
-                if ui.add_enabled(can_check, icons::button("checkmark", "", "Check Archives…")).clicked() {
-                    ui.close();
-                    self.open_health(ui.ctx(), None);
-                }
-                if ui.add_enabled(can_check, icons::button("office-chart-bar", "", "Library Stats…")).clicked() {
-                    ui.close();
-                    self.open_stats(None);
-                }
-                ui.separator();
-                if ui.add(icons::button("configure", "", "Settings…")).clicked() {
-                    ui.close();
-                    self.settings_dialog = Some(SettingsDialog::new(self.settings.clone(), None));
-                }
-                ui.separator();
-                if ui.add(icons::button("application-exit", "", "Quit")).clicked() {
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             });
+            ui.menu_button("View", |ui| self.view_menu(ui));
+            ui.menu_button("Tools", |ui| self.tools_menu(ui));
             ui.menu_button("Help", |ui| {
                 if ui.add(icons::button("help-about", "", "About Pullbox")).clicked() {
                     ui.close();
@@ -1055,6 +1030,136 @@ impl PullboxApp {
                 }
             });
         });
+        action
+    }
+
+    fn file_menu(&mut self, ui: &mut egui::Ui) {
+        if ui.add(icons::button("folder-new", "", "Add Library Folder…")).clicked() {
+            ui.close();
+            self.add_folder();
+        }
+        let can_scan = self.scan.is_none() && !self.roots.is_empty();
+        if ui.add_enabled(can_scan, icons::button("view-refresh", "", "Refresh Library")).clicked() {
+            ui.close();
+            self.start_scan(ui.ctx());
+        }
+        ui.separator();
+        if ui.add(icons::button("configure", "", "Settings…")).clicked() {
+            ui.close();
+            self.settings_dialog = Some(SettingsDialog::new(self.settings.clone(), None));
+        }
+        ui.separator();
+        if ui.add(icons::button("application-exit", "", "Quit")).clicked() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    /// The same actions as the toolbar and a comic's context menu, on the
+    /// selected comics.
+    fn comic_menu(&mut self, ui: &mut egui::Ui) -> Option<ComicAction> {
+        let showing_comics = !self.pull_list_open && !self.roots.is_empty();
+        let disabled_reason = if !showing_comics {
+            "Show the library first"
+        } else if self.job.is_some() {
+            "Wait for the current job to finish"
+        } else if self.selection.is_empty() {
+            "Select comics first"
+        } else {
+            ""
+        };
+        let enabled = disabled_reason.is_empty();
+        let selected = || self.selection.paths_in_order(&self.comics, &self.visible);
+        let item = |ui: &mut egui::Ui, icon: &str, label: &str, shortcut: &str| {
+            ui.add_enabled(enabled, icons::button(icon, "", label).shortcut_text(shortcut))
+                .on_disabled_hover_text(disabled_reason)
+                .clicked()
+        };
+
+        if item(ui, "document-edit", "Edit Info…", "Ctrl+I") {
+            return Some(ComicAction::EditInfo(selected()));
+        }
+        if item(ui, "globe", "Look Up…", "") {
+            return Some(ComicAction::LookUp(selected()));
+        }
+        // Pages can only be edited one CBZ at a time.
+        let one_cbz = match selected().as_slice() {
+            [path] => self.comics.iter().find(|c| &c.path == path).filter(|c| c.format == Format::Cbz).map(|c| c.path.clone()),
+            _ => None,
+        };
+        let pages = ui
+            .add_enabled(enabled && one_cbz.is_some(), icons::button("document-multiple", "", "Edit Pages…"))
+            .on_disabled_hover_text(if enabled { "Select one CBZ comic" } else { disabled_reason });
+        if pages.clicked() {
+            return one_cbz.map(ComicAction::EditPages);
+        }
+        ui.separator();
+        if item(ui, "convert", "Convert to CBZ", "") {
+            return Some(ComicAction::ConvertToCbz(selected()));
+        }
+        if item(ui, "archive-insert", "Compress to AVIF…", "") {
+            return Some(ComicAction::CompressAvif(selected()));
+        }
+        ui.separator();
+        let first = selected().into_iter().next();
+        let in_folder = first.as_deref().and_then(Path::parent).map(Path::to_path_buf);
+        if ui
+            .add_enabled(showing_comics && in_folder.is_some(), icons::button("folder-open", "", "Show in File Manager"))
+            .clicked()
+        {
+            return in_folder.map(ComicAction::OpenInFileManager);
+        }
+        ui.separator();
+        let can_select = showing_comics && !self.visible.is_empty();
+        if ui.add_enabled(can_select, icons::button("edit-select-all", "", "Select All").shortcut_text("Ctrl+A")).clicked() {
+            ui.close();
+            self.selection.select_all(&self.comics, &self.visible);
+        }
+        None
+    }
+
+    fn view_menu(&mut self, ui: &mut egui::Ui) {
+        let in_library = !self.pull_list_open && !self.roots.is_empty();
+        for mode in [ViewMode::Grid, ViewMode::List] {
+            let response = ui.add_enabled(in_library, egui::RadioButton::new(self.view_mode == mode, mode.label()));
+            if response.clicked() {
+                ui.close();
+                self.view_mode = mode;
+            }
+        }
+        ui.separator();
+        let mut details = self.settings.show_details;
+        if ui.add_enabled(in_library, egui::Checkbox::new(&mut details, "Details Pane")).changed() {
+            ui.close();
+            self.settings.show_details = details;
+            let saved = self.settings.save();
+            self.report_error(saved);
+        }
+        ui.separator();
+        let mut pull_list = self.pull_list_open;
+        if ui.add_enabled(!self.comics.is_empty(), egui::Checkbox::new(&mut pull_list, "Pull List")).changed() {
+            ui.close();
+            if pull_list {
+                self.open_pull_list(ui.ctx());
+            } else {
+                self.pull_list_open = false;
+            }
+        }
+    }
+
+    fn tools_menu(&mut self, ui: &mut egui::Ui) {
+        let can_check = !self.comics.is_empty();
+        if ui.add_enabled(can_check, icons::button("view-statistics", "", "Check Series…")).clicked() {
+            ui.close();
+            self.open_series_check(ui.ctx(), None);
+        }
+        if ui.add_enabled(can_check, icons::button("checkmark", "", "Check Archives…")).clicked() {
+            ui.close();
+            self.open_health(ui.ctx(), None);
+        }
+        if ui.add_enabled(can_check, icons::button("office-chart-bar", "", "Library Stats…")).clicked() {
+            ui.close();
+            self.open_stats(None);
+        }
     }
 
     /// Actions on the selected comics on the left; search and view options
@@ -1289,7 +1394,11 @@ impl eframe::App for PullboxApp {
 
         let panel_fill = ui.visuals().panel_fill;
         let bar = |margin: egui::Margin| egui::Frame::new().fill(panel_fill).inner_margin(margin);
-        egui::Panel::top("menu_bar").frame(bar(egui::Margin::symmetric(8, 3))).show(ui, |ui| self.menu_bar(ui));
+        let menu_action =
+            egui::Panel::top("menu_bar").frame(bar(egui::Margin::symmetric(8, 3))).show(ui, |ui| self.menu_bar(ui)).inner;
+        if let Some(action) = menu_action {
+            self.handle_comic_action(action, &ctx);
+        }
         let status_bar = egui::Panel::bottom("status_bar")
             .frame(bar(egui::Margin::symmetric(10, 5)))
             .show(ui, |ui| self.status_bar(ui));
