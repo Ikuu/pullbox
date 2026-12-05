@@ -5,6 +5,24 @@ section as its GitHub release notes, followed by
 `packaging/release-install.md`. Keep each entry on one line: GitHub shows
 line breaks in release notes as they are.
 
+## 0.7.0 – 2026-12-05
+
+### Additions
+- Tidy Up (toolbar, Comic menu or right-click): takes comics through converting CBRs to CBZ, looking them up on ComicVine (or manga on AniList), filling empty fields from Metron, removing bad pages and compressing to AVIF. Look-up matches, Metron's changes and the bad pages found are shown to check before anything is written, and each step can be skipped or the tidy-up stopped
+- To Tidy in the sidebar: comics that turn up in a library folder after its first scan are listed until they've been tidied up, with Tidy Up All… to do them all. Comics already in a folder when you add it, and everything in the library before this update, aren't listed. Mark as Tidied takes comics off the list without changing them
+- Settings has a Tidy Up section to turn each step on or off and set the compression quality it uses
+- Find Bad Pages (Tools menu, or right-click a folder): pages marked as bad in the page editor, such as scanner credits and adverts, are found in other comics even when re-encoded or resized, and can be removed. Every page found starts ticked; untick one that isn't really bad to keep it
+- Follow manga on the pull list, from Choose Series or by right-clicking a series' folder (which also works for comics). New chapters come from MangaUpdates and status from AniList, and an optional Suwayomi server (Settings) adds the chapters on its sources. A manga's new chapters show as one card, opening it in Suwayomi or on MangaUpdates
+- Fill Empty Fields from Metron (right-click menu and Comic menu): looks each comic up and lists the age rating, imprint, genre, format, barcode and, for a finished series, issue count Metron would fill in, next to what the comic has now. Empty fields start ticked and ones with a different value unticked, and nothing is written until Apply
+- The Series Check can look its comics up on Metron: which issues each trade reprints, and whether each series has ended, so issues after your last one in a completed or cancelled series count as missing. Results are kept, so a stopped lookup carries on later
+- The pull list shows announced issues' final order cutoffs and prices from Metron
+
+### Changes
+- The pull list opens in the main window in place of the comics rather than as a pop-up, and a check carries on while the library is shown. New and upcoming issues each get a cover card linking to ComicVine, and a followed series' card lists every new, upcoming and missing issue, not just the newest and the next
+- The menu bar is split into File, Comic, View, Tools and Help menus
+- A scan's status line says how many new comics it put on To Tidy
+- The Settings window scrolls when it's taller than the screen
+
 ## 0.6.0 – 2026-12-05
 
 ### Additions
