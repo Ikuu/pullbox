@@ -5,7 +5,7 @@ section as its GitHub release notes, followed by
 `packaging/release-install.md`. Keep each entry on one line: GitHub shows
 line breaks in release notes as they are.
 
-## Unreleased
+## 0.8.0 – 2026-12-09
 
 ### Additions
 - Tidy Up has a Check Details step after the look-ups: each comic's details are shown as they now are, one comic at a time, to correct by hand before carrying on. It can be turned off in Settings
