@@ -167,11 +167,36 @@ impl InfoEditor {
             ui.label(RichText::new(self.subject()).weak());
         });
         ui.add_space(4.0);
+        self.tabs(ui);
+    }
+
+    /// The tabs the fields are grouped into, to pick one.
+    pub fn tabs(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             for tab in Tab::ALL {
                 widgets::selectable_value(ui, &mut self.tab, tab, tab.title());
             }
         });
+    }
+
+    /// The current tab's fields, scrolling within `height`. For Tidy Up,
+    /// which shows the form for one comic at a time.
+    pub fn form(&mut self, ui: &mut egui::Ui, height: f32) {
+        egui::ScrollArea::vertical().id_salt("info_form").max_height(height).auto_shrink([false, true]).show(ui, |ui| {
+            // Room for the scroll bar, so it doesn't cover the fields.
+            ui.set_width(ui.available_width() - 12.0);
+            self.tab_contents(ui);
+        });
+    }
+
+    /// How many fields have been changed.
+    pub fn changed_count(&self) -> usize {
+        self.fields.iter().filter(|f| f.is_changed()).count()
+    }
+
+    /// Every field holds a value it can have.
+    pub fn is_valid(&self) -> bool {
+        self.fields.iter().all(FieldState::is_valid)
     }
 
     fn subject(&self) -> String {
@@ -230,7 +255,8 @@ impl InfoEditor {
         outcome
     }
 
-    fn changes(&self) -> Vec<(&'static str, String)> {
+    /// The fields changed, with their new values; an empty value clears one.
+    pub fn changes(&self) -> Vec<(&'static str, String)> {
         self.fields
             .iter()
             .filter(|f| f.is_changed())

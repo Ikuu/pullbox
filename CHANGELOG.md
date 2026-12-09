@@ -5,6 +5,22 @@ section as its GitHub release notes, followed by
 `packaging/release-install.md`. Keep each entry on one line: GitHub shows
 line breaks in release notes as they are.
 
+## Unreleased
+
+### Additions
+- Tidy Up has a Check Details step after the look-ups: each comic's details are shown as they now are, one comic at a time, to correct by hand before carrying on. It can be turned off in Settings
+- Tidy Up's bad pages step shows every comic's pages to look through yourself. Pages that look like ones on the bad page list start marked to be removed; double-click any page to remove or keep it, and Mark as Bad adds a page to the list and finds it in the other comics too
+- To Tidy is a page of its own: the covers of the comics waiting to be tidied, what they need, and Tidy Up All…, Tidy Up Selected… and Mark as Tidied at the top
+
+### Changes
+- Tidy Up runs in one window, with its steps listed down the side along with what each did, instead of opening and closing a window for each step. It ends with a summary of what was done
+- Tidy Up only has a Convert step when there are CBRs, and only a Compress step when there's something uncompressed
+
+### Bug Fixes
+- Tidy Up's bad pages step no longer disappears before you can check the pages it found
+- Field names such as Barcode in Tidy Up's Metron step no longer wrap one letter per line
+- The status bar's "selected" count only counts comics that are shown
+
 ## 0.7.1 – 2026-12-05
 
 ### Additions

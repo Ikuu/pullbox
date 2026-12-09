@@ -187,22 +187,37 @@ impl MetronFillDialog {
     }
 
     pub fn show(&mut self, ctx: &egui::Context) -> Option<MetronFillOutcome> {
-        self.receive_events();
         let width = (ctx.content_rect().width() - 60.0).clamp(480.0, 760.0);
         let body_height = (ctx.content_rect().height() - 220.0).clamp(160.0, 560.0);
         let modal = egui::Modal::new(egui::Id::new("metron_fill_dialog")).show(ctx, |ui| {
             ui.set_width(width);
-            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-            self.header(ui);
-            ui.separator();
-            egui::ScrollArea::vertical().max_height(body_height).auto_shrink([false, true]).show(ui, |ui| self.body(ui));
-            ui.separator();
-            self.footer(ui)
+            self.layout(ui, body_height, false)
         });
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             return Some(MetronFillOutcome::Cancel);
         }
         modal.inner
+    }
+
+    /// The dialog's contents, filling `size` of Tidy Up's window.
+    pub fn contents(&mut self, ui: &mut egui::Ui, size: egui::Vec2) -> Option<MetronFillOutcome> {
+        self.layout(ui, size.y, true)
+    }
+
+    /// With `fill`, the comics take what's left of `height` once the header
+    /// and footer are in, so the footer sits at the bottom; otherwise
+    /// `height` is the most the comics take.
+    fn layout(&mut self, ui: &mut egui::Ui, height: f32, fill: bool) -> Option<MetronFillOutcome> {
+        self.receive_events();
+        let top = ui.cursor().top();
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+        self.header(ui);
+        ui.separator();
+        // Room for the footer.
+        let body_height = if fill { (height - (ui.cursor().top() - top) - 44.0).max(160.0) } else { height };
+        egui::ScrollArea::vertical().max_height(body_height).auto_shrink([false, !fill]).show(ui, |ui| self.body(ui));
+        ui.separator();
+        self.footer(ui)
     }
 
     fn header(&self, ui: &mut egui::Ui) {
@@ -301,6 +316,9 @@ impl MetronFillDialog {
 
 /// A comic's changes: a tick box and field name, what it has, and Metron's value.
 fn change_grid(ui: &mut egui::Ui, id: usize, changes: &mut [Change]) {
+    // A grid column starts narrow and only grows to fit what's in it, so
+    // wrapped labels would stay squeezed (a letter or two a line).
+    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
     egui::Grid::new(("metron_changes", id)).num_columns(3).spacing([16.0, 4.0]).show(ui, |ui| {
         for change in changes.iter_mut() {
             ui.checkbox(&mut change.apply, field_label(change.field));
@@ -363,5 +381,35 @@ mod tests {
         );
         assert_eq!(field_label("GTIN"), "Barcode");
         assert_eq!(field_label("AgeRating"), "Age Rating");
+    }
+
+    /// A dialog with one comic looked up, without looking anything up.
+    fn looked_up(changes: Vec<Change>) -> MetronFillDialog {
+        let (_, events) = channel();
+        let item = Item { path: PathBuf::from("/c/a.cbz"), name: "a.cbz".into(), state: State::Found(changes) };
+        let stop = Arc::new(AtomicBool::new(false));
+        MetronFillDialog { items: vec![item], events, stop, current: None, running: false, stopped: None, tidy: true }
+    }
+
+    #[test]
+    fn field_names_stay_on_one_line_in_tidy_up() {
+        let ctx = egui::Context::default();
+        theme::apply_for_test(&ctx);
+        let barcode = Change { field: "GTIN", current: String::new(), new: "70985304713100711".into(), apply: true };
+        let mut dialog = looked_up(vec![barcode]);
+        let mut row_height = 0.0;
+        for _ in 0..3 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                // As in Tidy Up's window, which wraps text.
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                let top = ui.cursor().top();
+                dialog.body(ui);
+                row_height = ui.cursor().top() - top;
+            });
+            output.textures_delta.clear();
+        }
+        // The comic's name and one row of changes (about 52 points), not
+        // "Bar / co / de" (about 74).
+        assert!(row_height < 62.0, "the change takes {row_height} points");
     }
 }

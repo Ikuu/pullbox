@@ -17,6 +17,7 @@ pub mod info_editor;
 pub mod manga_picker;
 pub mod metron_fill_dialog;
 pub mod page_editor;
+pub mod page_tiles;
 pub mod progress_bar;
 pub mod pull_list_view;
 pub mod quit_dialog;
@@ -25,7 +26,9 @@ pub mod series_check_dialog;
 pub mod settings_dialog;
 pub mod stats_dialog;
 pub mod story_arcs_dialog;
-pub mod tidy_dialog;
+pub mod tidy_details;
+pub mod tidy_window;
+pub mod to_tidy_page;
 pub mod toasts;
 pub mod widgets;
 
@@ -52,6 +55,7 @@ pub use series_check_dialog::{MetronAccess, SeriesCheckDialog, SeriesCheckOutcom
 pub use settings_dialog::{SettingsDialog, SettingsOutcome};
 pub use stats_dialog::StatsDialog;
 pub use story_arcs_dialog::{ArcsOutcome, StoryArcsDialog};
-pub use tidy_dialog::{TidyDialog, TidyOutcome};
+pub use tidy_details::{DetailsItem, DetailsOutcome, DetailsReview};
+pub use tidy_window::{JobStatus as TidyJobStatus, TidyAction, TidyView, TidyWindow};
 pub use toasts::{ToastKind, Toasts};
 pub use comicvine_dialog::{ComicVineDialog, FieldValues, ScrapeOutcome, Target as ComicVineTarget};

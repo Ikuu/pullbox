@@ -162,7 +162,7 @@ impl FolderTree {
                 Scope::ToTidy => {
                     response = response.on_hover_text(
                         "Comics that have turned up in the library and haven't been tidied up: \
-                         converted, looked up, rid of bad pages and compressed. Right-click for Tidy Up All.",
+                         converted, looked up, rid of bad pages and compressed.",
                     );
                 }
                 _ => {}

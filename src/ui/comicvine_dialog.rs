@@ -113,6 +113,10 @@ impl Sizes {
         }
     }
 
+    fn for_area(size: egui::Vec2) -> Self {
+        Self { width: size.x, body_height: (size.y - Self::CHROME_HEIGHT).max(200.0) }
+    }
+
     fn list_width(self) -> f32 {
         (self.width * 0.34).min(340.0)
     }
@@ -188,49 +192,57 @@ impl ComicVineDialog {
     }
 
     pub fn show(&mut self, ctx: &egui::Context) -> Option<ScrapeOutcome> {
-        self.receive_events();
-
         let sizes = Sizes::for_screen(ctx.content_rect());
         let modal = egui::Modal::new(egui::Id::new("comicvine_dialog")).show(ctx, |ui| {
             ui.set_width(sizes.width);
-            ui.horizontal(|ui| {
-                ui.heading("ComicVine");
-                ui.label(RichText::new(self.progress_text()).weak());
-                if self.items.iter().any(|i| matches!(i.status, Status::Searching)) {
-                    ui.spinner();
-                }
-            });
-            ui.separator();
-            ui.horizontal_top(|ui| {
-                ui.set_max_height(sizes.body_height);
-                ui.vertical(|ui| {
-                    ui.set_width(sizes.list_width());
-                    self.item_list(ui, sizes);
-                });
-                ui.separator();
-                // Scrolls if the details don't fit, e.g. on a short window.
-                // The explicit vertical layout matters: a scroll area inherits
-                // the surrounding (horizontal) layout otherwise.
-                let details_width = ui.available_width();
-                egui::ScrollArea::vertical()
-                    .id_salt("comicvine_details")
-                    .max_height(sizes.body_height)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        ui.vertical(|ui| {
-                            ui.set_width(details_width);
-                            self.item_details(ui, sizes);
-                        });
-                    });
-            });
-            ui.separator();
-            self.footer(ui)
+            self.layout(ui, sizes)
         });
 
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             return Some(ScrapeOutcome::Cancel);
         }
         modal.inner
+    }
+
+    /// The dialog's contents, filling `size` of Tidy Up's window.
+    pub fn contents(&mut self, ui: &mut Ui, size: egui::Vec2) -> Option<ScrapeOutcome> {
+        self.layout(ui, Sizes::for_area(size))
+    }
+
+    fn layout(&mut self, ui: &mut Ui, sizes: Sizes) -> Option<ScrapeOutcome> {
+        self.receive_events();
+        ui.horizontal(|ui| {
+            ui.heading("ComicVine");
+            ui.label(RichText::new(self.progress_text()).weak());
+            if self.items.iter().any(|i| matches!(i.status, Status::Searching)) {
+                ui.spinner();
+            }
+        });
+        ui.separator();
+        ui.horizontal_top(|ui| {
+            ui.set_max_height(sizes.body_height);
+            ui.vertical(|ui| {
+                ui.set_width(sizes.list_width());
+                self.item_list(ui, sizes);
+            });
+            ui.separator();
+            // Scrolls if the details don't fit, e.g. on a short window.
+            // The explicit vertical layout matters: a scroll area inherits
+            // the surrounding (horizontal) layout otherwise.
+            let details_width = ui.available_width();
+            egui::ScrollArea::vertical()
+                .id_salt("comicvine_details")
+                .max_height(sizes.body_height)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(details_width);
+                        self.item_details(ui, sizes);
+                    });
+                });
+        });
+        ui.separator();
+        self.footer(ui)
     }
 
     fn receive_events(&mut self) {

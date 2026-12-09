@@ -52,7 +52,7 @@ impl SettingsDialog {
 
                 ui.strong("Tidy Up");
                 ui.label(
-                    egui::RichText::new("The steps Tidy Up takes, in this order. Look-ups and bad pages are shown to check before they're written.")
+                    egui::RichText::new("The steps Tidy Up takes, in this order. Look-ups, details and bad pages are shown to check before they're written.")
                         .small()
                         .weak(),
                 );
@@ -60,6 +60,7 @@ impl SettingsDialog {
                 ui.checkbox(&mut tidy.convert_to_cbz, "Convert CBRs to CBZ");
                 ui.checkbox(&mut tidy.look_up, "Look up on ComicVine, or AniList for manga");
                 ui.checkbox(&mut tidy.metron, "Fill empty fields from Metron");
+                ui.checkbox(&mut tidy.details, "Check and edit each comic's details");
                 ui.checkbox(&mut tidy.bad_pages, "Remove bad pages");
                 ui.checkbox(&mut tidy.compress, "Compress to AVIF");
                 if tidy.compress {

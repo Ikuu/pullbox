@@ -45,6 +45,8 @@ pub struct TidySteps {
     /// ComicVine for comics, AniList for manga.
     pub look_up: bool,
     pub metron: bool,
+    /// Show each comic's details to check and edit by hand.
+    pub details: bool,
     pub bad_pages: bool,
     pub compress: bool,
     pub compress_options: CompressOptions,
@@ -56,6 +58,7 @@ impl Default for TidySteps {
             convert_to_cbz: true,
             look_up: true,
             metron: true,
+            details: true,
             bad_pages: true,
             compress: true,
             compress_options: CompressOptions::default(),

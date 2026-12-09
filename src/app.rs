@@ -19,16 +19,17 @@ use crate::ui::{
     DetailsPane, EditorOutcome, ErrorsDialog, FieldValues, FolderTree, HealthDialog, HealthOutcome, InfoEditor, PageEditor,
     MetronAccess, MetronFillDialog, MetronFillOutcome, PageEditorOutcome, PullListOutcome, PullListView, QuitOutcome, Scope, ScrapeOutcome,
     ArcsOutcome, Selection, SeriesCheckDialog, SeriesCheckOutcome, SettingsDialog, SettingsOutcome, StatsDialog,
-    StoryArcsDialog, TidyDialog, TidyOutcome, ToastKind, Toasts,
+    StoryArcsDialog, DetailsItem, DetailsOutcome, DetailsReview, TidyAction, TidyJobStatus, TidyView, TidyWindow, ToastKind, Toasts,
     TreeAction, comic_grid, progress_bar,
     show_quit_dialog, widgets,
 };
 use crate::icons::{self, Tone};
 use crate::ui::comic_actions::{METRON_DETAILS_HOVER, METRON_DETAILS_LABEL, TIDY_UP_HOVER, TIDY_UP_LABEL};
+use crate::ui::to_tidy_page::{self, ToTidyAction, ToTidyCounts};
 use crate::settings::{Settings, ViewMode};
 use crate::theme;
 use crate::thumbnails::Thumbnails;
-use crate::tidy::{Step, TidyRun};
+use crate::tidy::{Needs, Step, TidyRun};
 use crate::util::{format_bytes, now_secs, open_in_file_manager, today};
 
 /// Width of the details pane, including its margins.
@@ -75,11 +76,8 @@ pub struct PullboxApp {
     health: Option<HealthDialog>,
     bad_pages: Option<BadPagesDialog>,
     page_editor: Option<PageEditor>,
-    tidy_dialog: Option<TidyDialog>,
-    /// Tidy Up, while it takes comics through its steps.
-    tidy: Option<TidyRun>,
-    /// Tidy Up's bad pages step, apart from Find Bad Pages.
-    tidy_bad_pages: Option<BadPagesDialog>,
+    /// Tidy Up's window, from before it starts until it's closed.
+    tidy: Option<TidyWindow>,
     /// Kept once made, so a check carries on while the library is shown.
     pull_list: Option<PullListView>,
     /// The pull list is shown in place of the comics.
@@ -167,9 +165,7 @@ impl PullboxApp {
             health: None,
             bad_pages: None,
             page_editor: None,
-            tidy_dialog: None,
             tidy: None,
-            tidy_bad_pages: None,
             pull_list: None,
             pull_list_open: false,
             stats: None,
@@ -205,7 +201,10 @@ impl PullboxApp {
         if let Some(pull_list) = &mut self.pull_list {
             pull_list.update_comics(&self.db, &self.comics, &self.roots)?;
         }
-        for dialog in [&mut self.bad_pages, &mut self.tidy_bad_pages].into_iter().flatten() {
+        if let Some(dialog) = &mut self.bad_pages {
+            dialog.library_changed(&self.comics);
+        }
+        if let Some(TidyWindow { view: TidyView::BadPages(dialog), .. }) = &mut self.tidy {
             dialog.library_changed(&self.comics);
         }
         self.refresh_visible();
@@ -371,13 +370,18 @@ impl PullboxApp {
                         (true, true) => ToastKind::Info,
                         (true, false) => ToastKind::Success,
                     };
-                    match &mut self.tidy {
-                        // Shown once Tidy Up has finished.
-                        Some(run) if tidy => run.job_finished(&report),
-                        _ => self.set_errors(&format!("{} failed for some comics", kind.title()), report.errors),
+                    match self.tidy.as_mut().and_then(|t| t.run.as_mut()) {
+                        // Shown in Tidy Up's window: its errors once it's finished.
+                        Some(run) if tidy => {
+                            run.job_finished(&report);
+                            self.status = status;
+                        }
+                        _ => {
+                            self.set_errors(&format!("{} failed for some comics", kind.title()), report.errors);
+                            self.notify(toast, status);
+                        }
                     }
                     carry_on = !report.cancelled;
-                    self.notify(toast, status);
                 }
                 Err(e) => self.notify(ToastKind::Error, format!("{} failed: {e:#}", kind.title())),
             }
@@ -573,14 +577,8 @@ impl PullboxApp {
                 self.metron_fill = None;
                 self.save_info(ctx, edits);
             }
-            Some(MetronFillOutcome::Skip) => {
-                self.metron_fill = None;
-                self.advance_tidy(ctx);
-            }
-            Some(MetronFillOutcome::Cancel) => {
-                self.metron_fill = None;
-                self.stop_tidy();
-            }
+            // Skip is only offered in Tidy Up.
+            Some(MetronFillOutcome::Skip | MetronFillOutcome::Cancel) => self.metron_fill = None,
             None => {}
         }
     }
@@ -619,16 +617,10 @@ impl PullboxApp {
                     _ => self.save_info(ctx, edits),
                 }
             }
-            Some(ScrapeOutcome::Skip) => {
+            // Skip is only offered in Tidy Up.
+            Some(ScrapeOutcome::Skip | ScrapeOutcome::Cancel) => {
                 self.comicvine_dialog = None;
                 self.anilist_dialog = None;
-                self.advance_tidy(ctx);
-            }
-            Some(ScrapeOutcome::Cancel) => {
-                self.comicvine_dialog = None;
-                self.anilist_dialog = None;
-                // Only Tidy Up's look-ups are open while it runs.
-                self.stop_tidy();
             }
             None => {}
         }
@@ -748,18 +740,7 @@ impl PullboxApp {
                 self.start_job(ctx, JobKind::EditPages, vec![path], work);
             }
             Some(PageEditorOutcome::Cancel) => self.page_editor = None,
-            Some(PageEditorOutcome::MarkBad { pages, errors }) => {
-                match self.add_bad_pages(pages) {
-                    Ok(0) => {}
-                    Ok(1) => self.notify(ToastKind::Success, "Added a page to the bad page list"),
-                    Ok(n) => self.notify(ToastKind::Success, format!("Added {n} pages to the bad page list")),
-                    Err(e) => self.report_error(Err(e)),
-                }
-                if !errors.is_empty() {
-                    self.notify(ToastKind::Warning, format!("Couldn't add to the bad page list: {}", errors.join("; ")));
-                }
-                self.bad_pages_changed(ctx);
-            }
+            Some(PageEditorOutcome::MarkBad { pages, errors }) => self.mark_bad_pages(ctx, pages, &errors),
             None => {}
         }
     }
@@ -779,6 +760,21 @@ impl PullboxApp {
         Ok(added)
     }
 
+    /// Adds pages marked as bad to the bad page list, saying how it went,
+    /// and shows the list as it now is wherever it's used.
+    fn mark_bad_pages(&mut self, ctx: &egui::Context, pages: Vec<NewBadPage>, errors: &[String]) {
+        match self.add_bad_pages(pages) {
+            Ok(0) => {}
+            Ok(1) => self.notify(ToastKind::Success, "Added a page to the bad page list"),
+            Ok(n) => self.notify(ToastKind::Success, format!("Added {n} pages to the bad page list")),
+            Err(e) => self.report_error(Err(e)),
+        }
+        if !errors.is_empty() {
+            self.notify(ToastKind::Warning, format!("Couldn't add to the bad page list: {}", errors.join("; ")));
+        }
+        self.bad_pages_changed(ctx);
+    }
+
     /// Shows the bad page list as it now is wherever it's used.
     fn bad_pages_changed(&mut self, ctx: &egui::Context) {
         match self.db.bad_pages() {
@@ -786,8 +782,11 @@ impl PullboxApp {
                 if let Some(editor) = &mut self.page_editor {
                     editor.set_known(known.clone());
                 }
-                for dialog in [&mut self.bad_pages, &mut self.tidy_bad_pages].into_iter().flatten() {
+                if let Some(dialog) = &mut self.bad_pages {
                     dialog.set_known(known.clone(), ctx);
+                }
+                if let Some(dialog) = self.tidy_bad_pages() {
+                    dialog.set_known(known, ctx);
                 }
             }
             Err(e) => self.report_error(Err(e)),
@@ -822,6 +821,8 @@ impl PullboxApp {
                 self.bad_pages_changed(ctx);
             }
             Some(BadPagesOutcome::Close | BadPagesOutcome::Continue) => self.bad_pages = None,
+            // Only offered in Tidy Up.
+            Some(BadPagesOutcome::MarkBad { .. }) => {}
             None => {}
         }
     }
@@ -839,64 +840,159 @@ impl PullboxApp {
 
     // ----- tidy up -----
 
-    /// Asks before tidying up comics, saying what will be done.
+    /// Opens Tidy Up's window, which says what will be done before starting.
     fn open_tidy_up(&mut self, paths: Vec<PathBuf>) {
         if self.job_running() || paths.is_empty() {
             return;
         }
-        let has_manga = paths.iter().any(|p| self.kind_of(p) == LibraryKind::Manga);
-        let has_comics = paths.iter().any(|p| self.kind_of(p) == LibraryKind::Comic);
-        self.tidy_dialog = Some(TidyDialog::new(paths, has_comics, has_manga));
+        let picked: Vec<&ComicRecord> = paths.iter().filter_map(|p| self.comics.iter().find(|c| c.path == *p)).collect();
+        let needs = Needs {
+            to_convert: picked.iter().filter(|c| c.needs_cbz_conversion()).count(),
+            comics: picked.iter().filter(|c| self.kind_of(&c.path) == LibraryKind::Comic).count(),
+            manga: picked.iter().filter(|c| self.kind_of(&c.path) == LibraryKind::Manga).count(),
+            uncompressed: picked.iter().filter(|c| !c.compressed).count(),
+        };
+        self.tidy = Some(TidyWindow::new(paths, needs));
     }
 
-    fn show_tidy_dialog(&mut self, ctx: &egui::Context) {
-        let Some(dialog) = &mut self.tidy_dialog else { return };
-        match dialog.show(ctx, &self.settings.tidy) {
-            Some(TidyOutcome::Start { comics, steps }) => {
-                self.tidy_dialog = None;
-                self.tidy = Some(TidyRun::new(comics, steps));
+    /// Tidy Up's bad pages step, if it's being taken.
+    fn tidy_bad_pages(&mut self) -> Option<&mut BadPagesDialog> {
+        match self.tidy.as_mut().map(|t| &mut t.view) {
+            Some(TidyView::BadPages(dialog)) => Some(dialog),
+            _ => None,
+        }
+    }
+
+    fn show_tidy(&mut self, ctx: &egui::Context) {
+        let Some(window) = &mut self.tidy else { return };
+        let job = self.job.as_ref().filter(|job| job.tidy).map(|job| TidyJobStatus {
+            title: job.handle.kind.title(),
+            done: job.done,
+            total: job.total,
+            current: &job.current,
+            cancelling: job.handle.is_cancelling(),
+        });
+        let action = window.show(ctx, &self.settings.tidy, job);
+        // Saved straight away: ignoring a publisher isn't undone by stopping.
+        if let TidyView::ComicVine(dialog) = &mut window.view
+            && let Some(ignored) = dialog.take_ignored_publishers()
+        {
+            self.settings.comicvine_ignored_publishers = ignored;
+            let saved = self.settings.save();
+            self.report_error(saved);
+        }
+        let Some(action) = action else { return };
+        match action {
+            TidyAction::Start(steps) => {
+                if self.job_running() {
+                    return;
+                }
+                if let Some(window) = &mut self.tidy {
+                    window.run = Some(TidyRun::new(window.comics().to_vec(), steps));
+                }
                 self.advance_tidy(ctx);
             }
             // Opened on top; the steps shown change once it's saved.
-            Some(TidyOutcome::Settings) => self.settings_dialog = Some(SettingsDialog::new(self.settings.clone(), None)),
-            Some(TidyOutcome::Cancel) => self.tidy_dialog = None,
-            None => {}
+            TidyAction::Settings => self.settings_dialog = Some(SettingsDialog::new(self.settings.clone(), None)),
+            TidyAction::Close => self.tidy = None,
+            TidyAction::Stop => match &self.job {
+                // Stops once the job has.
+                Some(job) if job.tidy => job.handle.cancel(),
+                _ => self.stop_tidy(),
+            },
+            TidyAction::Lookup(ScrapeOutcome::Apply(edits)) | TidyAction::Metron(MetronFillOutcome::Apply(edits)) => {
+                self.set_tidy_view(TidyView::Working);
+                self.save_info(ctx, edits);
+            }
+            TidyAction::Lookup(ScrapeOutcome::Skip) | TidyAction::Metron(MetronFillOutcome::Skip) => {
+                self.tidy_step_skipped("nothing written");
+                self.advance_tidy(ctx);
+            }
+            TidyAction::Lookup(ScrapeOutcome::Cancel) | TidyAction::Metron(MetronFillOutcome::Cancel) => self.stop_tidy(),
+            TidyAction::Details(outcome) => match outcome {
+                DetailsOutcome::Save(edits) => {
+                    self.set_tidy_view(TidyView::Working);
+                    self.save_info(ctx, edits);
+                }
+                DetailsOutcome::Continue => {
+                    if let Some(run) = self.tidy.as_mut().and_then(|t| t.run.as_mut()) {
+                        run.done("Nothing changed");
+                    }
+                    self.advance_tidy(ctx);
+                }
+                DetailsOutcome::Skip => {
+                    self.tidy_step_skipped("changes not saved");
+                    self.advance_tidy(ctx);
+                }
+                DetailsOutcome::Stop => self.stop_tidy(),
+            },
+            TidyAction::BadPages(outcome) => match outcome {
+                BadPagesOutcome::Remove(removals) => {
+                    self.set_tidy_view(TidyView::Working);
+                    self.remove_bad_pages(ctx, removals);
+                }
+                BadPagesOutcome::Continue => {
+                    if let Some(run) = self.tidy.as_mut().and_then(|t| t.run.as_mut()) {
+                        run.done("Nothing removed");
+                    }
+                    self.advance_tidy(ctx);
+                }
+                BadPagesOutcome::Close => self.stop_tidy(),
+                BadPagesOutcome::MarkBad { pages, errors } => self.mark_bad_pages(ctx, pages, &errors),
+                BadPagesOutcome::Show(path) => self.show_comic(&path),
+                // Not offered in Tidy Up.
+                BadPagesOutcome::EditPages(_) | BadPagesOutcome::Forget(_) => {}
+            },
+        }
+    }
+
+    fn set_tidy_view(&mut self, view: TidyView) {
+        if let Some(window) = &mut self.tidy {
+            window.view = view;
+        }
+    }
+
+    fn tidy_step_skipped(&mut self, reason: &str) {
+        if let Some(run) = self.tidy.as_mut().and_then(|t| t.run.as_mut()) {
+            run.skipped(reason);
         }
     }
 
     /// Takes Tidy Up's next step that has something to do, or finishes.
     fn advance_tidy(&mut self, ctx: &egui::Context) {
-        while let Some(run) = &mut self.tidy {
-            let step = run.next_step();
-            match step {
-                Some(step) if !run.comics().is_empty() => {
-                    if self.start_tidy_step(ctx, step) {
-                        return;
-                    }
-                }
-                _ => return self.finish_tidy(),
+        loop {
+            let Some(run) = self.tidy.as_mut().and_then(|t| t.run.as_mut()) else { return };
+            let Some(step) = run.next_step() else { return self.finish_tidy() };
+            if run.comics().is_empty() {
+                run.skipped("no comics left to tidy");
+                continue;
+            }
+            match self.start_tidy_step(ctx, step) {
+                Ok(view) => return self.set_tidy_view(view),
+                Err(reason) => self.tidy_step_skipped(&reason),
             }
         }
     }
 
-    /// Starts a step of Tidy Up. False if there's nothing for it to do, so
-    /// it's skipped.
-    fn start_tidy_step(&mut self, ctx: &egui::Context, step: Step) -> bool {
-        let Some(run) = &self.tidy else { return false };
+    /// Starts a step of Tidy Up, returning what the window shows for it, or
+    /// why it's skipped if there's nothing for it to do.
+    fn start_tidy_step(&mut self, ctx: &egui::Context, step: Step) -> Result<TidyView, String> {
+        let Some(run) = self.tidy.as_ref().and_then(|t| t.run.as_ref()) else { return Err("stopped".into()) };
         let comics: Vec<ComicRecord> =
             run.comics().iter().filter_map(|path| self.comics.iter().find(|c| c.path == *path)).cloned().collect();
         // Only CBZs can be written.
         let writable = |kind: LibraryKind| -> Vec<&ComicRecord> {
             comics.iter().filter(|c| c.format == Format::Cbz && self.kind_of(&c.path) == kind).collect()
         };
-        match step {
+        let view = match step {
             Step::ConvertToCbz => {
                 let targets: Vec<PathBuf> = comics.iter().filter(|c| c.needs_cbz_conversion()).map(|c| c.path.clone()).collect();
                 if targets.is_empty() {
-                    return false;
+                    return Err("they're all CBZs".into());
                 }
                 let work = |path: &Path| ComicRecord::load(&convert::convert_to_cbz(path)?);
                 self.start_job(ctx, JobKind::ConvertToCbz, targets, work);
+                TidyView::Working
             }
             Step::ComicVine => {
                 let targets: Vec<ComicVineTarget> = writable(LibraryKind::Comic)
@@ -904,15 +1000,13 @@ impl PullboxApp {
                     .map(|c| ComicVineTarget { path: c.path.clone(), file_name: c.file_name(), lookup: Lookup::for_comic(c) })
                     .collect();
                 if targets.is_empty() {
-                    return false;
+                    return Err("no CBZ comics to look up".into());
                 }
                 if self.settings.comicvine_api_key.is_empty() {
-                    self.notify(ToastKind::Warning, "Tidy Up didn't look the comics up: enter a ComicVine API key in Settings");
-                    return false;
+                    return Err("enter a ComicVine API key in Settings".into());
                 }
                 let (key, ignored) = (self.settings.comicvine_api_key.clone(), self.settings.comicvine_ignored_publishers.clone());
-                self.comicvine_dialog = Some(ComicVineDialog::new(targets, key, ignored, "Apply and Continue", ctx).in_tidy_up());
-                self.lookup_fills_editor = false;
+                TidyView::ComicVine(Box::new(ComicVineDialog::new(targets, key, ignored, "Apply and Continue", ctx).in_tidy_up()))
             }
             Step::AniList => {
                 let targets: Vec<AniListTarget> = writable(LibraryKind::Manga)
@@ -920,106 +1014,90 @@ impl PullboxApp {
                     .map(|c| AniListTarget { path: c.path.clone(), file_name: c.file_name(), lookup: MangaLookup::for_comic(c) })
                     .collect();
                 if targets.is_empty() {
-                    return false;
+                    return Err("no CBZ manga to look up".into());
                 }
-                self.anilist_dialog = Some(AniListDialog::new(targets, "Apply and Continue", ctx).in_tidy_up());
-                self.lookup_fills_editor = false;
+                TidyView::AniList(Box::new(AniListDialog::new(targets, "Apply and Continue", ctx).in_tidy_up()))
             }
             Step::Metron => {
                 let targets: Vec<PathBuf> = writable(LibraryKind::Comic).into_iter().map(|c| c.path.clone()).collect();
                 if targets.is_empty() {
-                    return false;
+                    return Err("no CBZ comics to fill in".into());
                 }
                 let Some(login) = self.settings.metron_login() else {
-                    self.notify(ToastKind::Warning, "Tidy Up didn't fill in fields from Metron: enter your Metron account in Settings");
-                    return false;
+                    return Err("enter your Metron account in Settings".into());
                 };
-                self.metron_fill = Some(MetronFillDialog::new(targets, login, ctx).in_tidy_up());
+                TidyView::Metron(Box::new(MetronFillDialog::new(targets, login, ctx).in_tidy_up()))
+            }
+            Step::Details => {
+                let targets: Vec<&ComicRecord> = comics.iter().filter(|c| c.format == Format::Cbz).collect();
+                if targets.is_empty() {
+                    return Err("no CBZ comics, which details can be written to".into());
+                }
+                let mut items = Vec::new();
+                for comic in targets {
+                    // A comic that can't be read is left out; writing to it would fail too.
+                    let Ok(info) = archive::read_comic_info(&comic.path) else { continue };
+                    let kind = self.kind_of(&comic.path);
+                    let untagged_manga = kind == LibraryKind::Manga && info.get("Manga").is_none();
+                    let mut editor = InfoEditor::new(vec![comic.path.clone()], &[info], None, kind.lookup_source());
+                    if untagged_manga {
+                        // As Edit Info does: offered as a change, so it can be undone.
+                        editor.fill(&[("Manga", MANGA_DEFAULT.to_owned())]);
+                    }
+                    items.push(DetailsItem { path: comic.path.clone(), editor });
+                }
+                if items.is_empty() {
+                    return Err("their details couldn't be read".into());
+                }
+                TidyView::Details(Box::new(DetailsReview::new(items)))
             }
             Step::BadPages => {
-                let known = match self.db.bad_pages() {
-                    Ok(known) => known,
-                    Err(e) => {
-                        self.report_error(Err(e));
-                        return false;
-                    }
-                };
-                let targets: Vec<(PathBuf, Format)> =
-                    comics.iter().filter(|c| c.format == Format::Cbz).map(|c| (c.path.clone(), c.format)).collect();
-                if known.is_empty() || targets.is_empty() {
-                    return false;
+                let targets: Vec<(PathBuf, Format)> = comics.iter().map(|c| (c.path.clone(), c.format)).collect();
+                if !targets.iter().any(|(_, format)| *format == Format::Cbz) {
+                    return Err("no CBZ comics, which pages can be removed from".into());
                 }
-                self.tidy_bad_pages = Some(BadPagesDialog::for_tidy_up(targets, known, self.db_path.clone(), ctx));
+                let known = self.db.bad_pages().map_err(|e| format!("couldn't read the bad page list: {e:#}"))?;
+                TidyView::BadPages(Box::new(BadPagesDialog::new("the comics being tidied".to_owned(), targets, known, self.db_path.clone(), ctx)))
             }
             Step::Compress => {
                 let targets: Vec<PathBuf> = comics.iter().filter(|c| !c.compressed).map(|c| c.path.clone()).collect();
                 if targets.is_empty() {
-                    return false;
+                    return Err("they're all compressed".into());
                 }
-                if let Err(e) = convert::check_avifenc() {
-                    self.notify(ToastKind::Warning, format!("Tidy Up didn't compress the comics: {e:#}"));
-                    return false;
-                }
+                convert::check_avifenc().map_err(|e| format!("{e:#}"))?;
                 let options = self.settings.tidy.compress_options;
                 let work = move |path: &Path| ComicRecord::load(&convert::compress_avif(path, options)?);
                 self.start_job(ctx, JobKind::CompressAvif, targets, work);
+                TidyView::Working
             }
-        }
-        true
+        };
+        Ok(view)
     }
 
-    fn show_tidy_bad_pages(&mut self, ctx: &egui::Context) {
-        let Some(dialog) = &mut self.tidy_bad_pages else { return };
-        match dialog.show(ctx) {
-            Some(BadPagesOutcome::Show(path)) => self.show_comic(&path),
-            Some(BadPagesOutcome::Remove(removals)) => {
-                if self.job.is_some() {
-                    return self.notify(ToastKind::Info, "Wait for the current job to finish");
-                }
-                self.tidy_bad_pages = None;
-                self.remove_bad_pages(ctx, removals);
-            }
-            Some(BadPagesOutcome::Continue) => {
-                self.tidy_bad_pages = None;
-                self.advance_tidy(ctx);
-            }
-            Some(BadPagesOutcome::Close) => {
-                self.tidy_bad_pages = None;
-                self.stop_tidy();
-            }
-            // Not offered while tidying up.
-            Some(BadPagesOutcome::EditPages(_) | BadPagesOutcome::Forget(_)) | None => {}
-        }
-    }
-
-    /// Takes the comics Tidy Up got through every step with off To Tidy.
+    /// Takes the comics Tidy Up got through every step with off To Tidy,
+    /// and shows what was done.
     fn finish_tidy(&mut self) {
-        let Some(run) = self.tidy.take() else { return };
-        let (tidied, errors) = run.finish();
+        let Some(run) = self.tidy.as_ref().and_then(|t| t.run.as_ref()) else { return };
+        let (tidied, errors) = run.outcome();
+        let (tidied, errors) = (tidied.to_vec(), errors.to_vec());
+        self.set_tidy_view(TidyView::Finished);
         let marked = self.db.mark_tidied(&tidied);
         self.report_error(marked);
-        let failed = errors.len();
         self.set_errors("Tidy Up couldn't finish some comics", errors);
         let reloaded = self.reload();
         self.report_error(reloaded);
-        let done = match tidied.len() {
-            1 => "Tidied up 1 comic".to_owned(),
-            n => format!("Tidied up {n} comics"),
-        };
-        match failed {
-            0 => self.notify(ToastKind::Success, done),
-            n => self.notify(ToastKind::Warning, format!("{done}; {n} couldn't be and stay on To Tidy")),
-        }
+        self.status = format!("Tidied up {}", crate::tidy::count(tidied.len()));
     }
 
-    /// Stops Tidy Up part way, e.g. when a step's dialog is cancelled.
-    /// What was done is kept; the comics stay on To Tidy.
+    /// Stops Tidy Up part way, e.g. when a step's Stop Tidying is clicked,
+    /// and shows what was done. That's kept; the comics stay on To Tidy.
     fn stop_tidy(&mut self) {
-        let Some(run) = self.tidy.take() else { return };
-        self.tidy_bad_pages = None;
-        let (_, errors) = run.finish();
+        let Some(run) = self.tidy.as_mut().and_then(|t| t.run.as_mut()) else { return };
+        run.stop();
+        let errors = run.outcome().1.to_vec();
+        self.set_tidy_view(TidyView::Finished);
         self.set_errors("Tidy Up couldn't finish some comics", errors);
-        self.notify(ToastKind::Info, "Stopped tidying up. The comics stay on To Tidy");
+        self.status = "Stopped tidying up. The comics stay on To Tidy".to_owned();
     }
 
     fn mark_tidied(&mut self, paths: Vec<PathBuf>) {
@@ -1111,7 +1189,7 @@ impl PullboxApp {
     fn busy_reason(&self) -> Option<&'static str> {
         if self.job.is_some() {
             Some("Wait for the current job to finish")
-        } else if self.tidy.is_some() {
+        } else if self.tidy.as_ref().is_some_and(TidyWindow::is_running) {
             Some("Wait for Tidy Up to finish")
         } else {
             None
@@ -1135,14 +1213,13 @@ impl PullboxApp {
         let total = paths.len();
         let handle = jobs::spawn(kind, self.db_path.clone(), paths, work, move || ctx.request_repaint());
         // Nothing else can start a job while Tidy Up runs.
-        let tidy = self.tidy.is_some();
+        let tidy = self.tidy.as_ref().is_some_and(TidyWindow::is_running);
         self.job = Some(JobProgress { handle, tidy, done: 0, total, current: String::new() });
     }
 
     fn modal_open(&self) -> bool {
         self.editor.is_some()
             || self.page_editor.is_some()
-            || self.tidy_dialog.is_some()
             || self.compress_dialog.is_some()
             || self.comicvine_dialog.is_some()
             || self.anilist_dialog.is_some()
@@ -1563,7 +1640,7 @@ impl PullboxApp {
     }
 
     fn view_menu(&mut self, ui: &mut egui::Ui) {
-        let in_library = !self.pull_list_open && !self.roots.is_empty();
+        let in_library = !self.pull_list_open && !self.roots.is_empty() && self.filter.scope != Scope::ToTidy;
         for mode in [ViewMode::Grid, ViewMode::List] {
             let response = ui.add_enabled(in_library, egui::RadioButton::new(self.view_mode == mode, mode.label()));
             if response.clicked() {
@@ -1718,7 +1795,12 @@ impl PullboxApp {
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label(format!("{} comics", self.visible.len()));
-            let selected = self.selection.len();
+            // Only those shown: comics tidied off To Tidy stay selected.
+            let selected = if self.selection.is_empty() {
+                0
+            } else {
+                self.visible.iter().filter(|&&i| self.selection.contains(&self.comics[i].path)).count()
+            };
             if selected > 0 {
                 ui.separator();
                 ui.label(format!("{selected} selected"));
@@ -1742,7 +1824,7 @@ impl PullboxApp {
                         progress_bar(ui, 200.0, fraction(scan.done, scan.total), &format!("{}/{}", scan.done, scan.total));
                     }
                 }
-                if let Some(run) = &self.tidy
+                if let Some(run) = self.tidy.as_ref().and_then(|t| t.run.as_ref())
                     && let Some(step) = run.current_step()
                 {
                     let (number, total) = run.progress();
@@ -1787,8 +1869,37 @@ impl PullboxApp {
         });
     }
 
+    /// The To Tidy page: Tidy Up at the top, the comics' covers below.
+    fn show_to_tidy(&mut self, ui: &mut egui::Ui) -> Option<ComicAction> {
+        let shown: Vec<&ComicRecord> = self.visible.iter().map(|&i| &self.comics[i]).collect();
+        let counts = ToTidyCounts {
+            comics: shown.len(),
+            to_convert: shown.iter().filter(|c| c.needs_cbz_conversion()).count(),
+            uncompressed: shown.iter().filter(|c| !c.compressed).count(),
+            selected: shown.iter().filter(|c| self.selection.contains(&c.path)).count(),
+        };
+        let all: Vec<PathBuf> = shown.iter().map(|c| c.path.clone()).collect();
+        let busy = self.busy_reason();
+        let action = match to_tidy_page::header(ui, counts, busy, &mut self.grid.cell_width) {
+            Some(ToTidyAction::TidyAll) => Some(ComicAction::TidyUp(all)),
+            Some(ToTidyAction::TidySelected) => {
+                Some(ComicAction::TidyUp(self.selection.paths_in_order(&self.comics, &self.visible)))
+            }
+            Some(ToTidyAction::MarkSelectedTidied) => {
+                Some(ComicAction::MarkTidied(self.selection.paths_in_order(&self.comics, &self.visible)))
+            }
+            None => None,
+        };
+        if counts.comics == 0 {
+            to_tidy_page::empty_hint(ui);
+            return action;
+        }
+        ui.add_space(6.0);
+        action.or(self.comic_view(ui, ViewMode::Grid))
+    }
+
     /// Draws the list or grid of comics.
-    fn comic_view(&mut self, ui: &mut egui::Ui) -> Option<ComicAction> {
+    fn comic_view(&mut self, ui: &mut egui::Ui, mode: ViewMode) -> Option<ComicAction> {
         let scroll_to = self
             .scroll_to
             .take()
@@ -1801,7 +1912,7 @@ impl PullboxApp {
             folder: self.filter.scope.folder().filter(|_| self.filter.search.trim().is_empty()),
             to_tidy: &self.to_tidy,
         };
-        match self.view_mode {
+        match mode {
             ViewMode::Grid => self.grid.show(ui, &mut view, &mut self.thumbnails, scroll_to),
             ViewMode::List => {
                 let response = self.table.show(ui, &mut view, scroll_to);
@@ -1890,13 +2001,15 @@ impl eframe::App for PullboxApp {
         // Added after the tree, so it spans only the comic and details panes.
         // The pull list takes the place of all three.
         let pull_list = self.pull_list_open && self.pull_list.is_some();
+        // To Tidy has its own page in place of the toolbar and details pane.
+        let to_tidy = !pull_list && !self.roots.is_empty() && self.filter.scope == Scope::ToTidy;
         let mut actions = Vec::new();
-        if !self.roots.is_empty() && !pull_list {
+        if !self.roots.is_empty() && !pull_list && !to_tidy {
             let toolbar = egui::Panel::top("toolbar").frame(bar(egui::Margin::symmetric(10, 8)));
             actions.extend(toolbar.show(ui, |ui| self.toolbar(ui)).inner);
         }
 
-        if self.settings.show_details && !self.roots.is_empty() && !pull_list {
+        if self.settings.show_details && !self.roots.is_empty() && !pull_list && !to_tidy {
             // Fixed, so it doesn't change size as different comics are selected.
             let details = egui::Panel::right("details")
                 .resizable(false)
@@ -1929,7 +2042,12 @@ impl eframe::App for PullboxApp {
                 self.empty_library_hint(ui);
                 return;
             }
-            actions.extend(self.comic_view(ui));
+            if to_tidy {
+                let page = egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 8, top: 8, bottom: 0 });
+                actions.extend(page.show(ui, |ui| self.show_to_tidy(ui)).inner);
+                return;
+            }
+            actions.extend(self.comic_view(ui, self.view_mode));
         });
         // The panes sit behind any open dialog; ignore them meanwhile.
         if !self.modal_open() {
@@ -1940,7 +2058,7 @@ impl eframe::App for PullboxApp {
 
         self.show_editor(&ctx);
         // Before Settings, which it can open on top of itself.
-        self.show_tidy_dialog(&ctx);
+        self.show_tidy(&ctx);
         self.show_compress_dialog(&ctx);
         self.show_lookup_dialogs(&ctx);
         self.show_metron_fill(&ctx);
@@ -1949,7 +2067,6 @@ impl eframe::App for PullboxApp {
         self.show_series_check(&ctx);
         self.show_health(&ctx);
         self.show_bad_pages(&ctx);
-        self.show_tidy_bad_pages(&ctx);
         self.show_page_editor(&ctx);
         if let Some(stats) = &mut self.stats && !stats.show(&ctx) {
             self.stats = None;
