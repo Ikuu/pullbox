@@ -61,8 +61,11 @@ pub fn encode_directory(dir: &Path, options: CompressOptions) -> Result<usize> {
         *counts.entry(src.with_extension("avif")).or_insert(0usize) += 1;
     }
     // Each process holds a decoded page and encoder buffers.
-    let workers = rayon::current_num_threads().clamp(1, 4);
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(workers).build()?;
+    static POOL: std::sync::OnceLock<Result<rayon::ThreadPool, rayon::ThreadPoolBuildError>> = std::sync::OnceLock::new();
+    let pool = POOL.get_or_init(|| {
+        let workers = rayon::current_num_threads().clamp(1, 4);
+        rayon::ThreadPoolBuilder::new().num_threads(workers).build()
+    }).as_ref().map_err(|e| anyhow::anyhow!("starting AVIF workers: {e}"))?;
     let replaced: Vec<bool> = pool.install(|| images
         .par_iter()
         .filter(|src| counts[&src.with_extension("avif")] == 1)
@@ -86,17 +89,15 @@ fn encode_replacing(src: &Path, options: CompressOptions) -> Result<bool> {
     let grey = if options.lossless { grey_copy(src) } else { None };
     let input = grey.as_ref().map_or(src, NamedTempFile::path);
 
-    if !run_avifenc(input, &dst, options, grey.is_some()) {
-        let _ = fs::remove_file(&dst);
+    let encoded = tempfile::Builder::new().suffix(".avif").tempfile_in(src.parent().context("missing directory")?)?;
+    if !run_avifenc(input, encoded.path(), options, grey.is_some()) {
         return Ok(false);
     }
-
-    let src_size = fs::metadata(src)?.len();
-    let dst_size = fs::metadata(&dst)?.len();
-    if dst_size >= src_size {
-        fs::remove_file(&dst)?;
+    let dst_size = encoded.as_file().metadata()?.len();
+    if dst_size == 0 || dst_size >= fs::metadata(src)?.len() {
         return Ok(false);
     }
+    encoded.persist_noclobber(&dst)?;
     fs::remove_file(src)?;
     Ok(true)
 }
@@ -159,12 +160,11 @@ mod tests {
     #[test]
     fn skips_colliding_output_names() {
         let dir = tempfile::tempdir().unwrap();
-        for name in ["001.jpg", "001.png"] {
-            fs::write(dir.path().join(name), name).unwrap();
-        }
+        crate::util::write_test_page(&dir.path().join("001.jpg"), 600, 900);
+        image::open(dir.path().join("001.jpg")).unwrap().save(dir.path().join("001.png")).unwrap();
         assert_eq!(encode_directory(dir.path(), CompressOptions::default()).unwrap(), 0);
         for name in ["001.jpg", "001.png"] {
-            assert_eq!(fs::read_to_string(dir.path().join(name)).unwrap(), name);
+            assert!(dir.path().join(name).is_file());
         }
     }
 

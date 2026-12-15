@@ -15,7 +15,7 @@ pub const FILE_NAME: &str = "ComicInfo.xml";
 
 #[derive(Clone, Debug, PartialEq)]
 enum Value {
-    Text(String),
+    Text { tag: String, text: String },
     /// Original XML of an element that has child elements.
     Raw(String),
 }
@@ -23,7 +23,6 @@ enum Value {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ComicInfo {
     root: String,
-    tags: std::collections::HashMap<String, String>,
     elements: Vec<(String, Value)>,
 }
 
@@ -34,7 +33,6 @@ impl ComicInfo {
         let doc = roxmltree::Document::parse(xml).context("invalid ComicInfo.xml")?;
 
         let root = opening_tag(&xml[doc.root_element().range()]);
-        let mut tags = std::collections::HashMap::new();
         let elements = doc
             .root_element()
             .children()
@@ -45,20 +43,20 @@ impl ComicInfo {
                 let value = if name.contains(':') || node.children().any(|c| c.is_element()) {
                     Value::Raw(xml[node.range()].to_owned())
                 } else {
-                    tags.insert(name.clone(), tag);
-                    Value::Text(node.text().unwrap_or_default().trim().to_owned())
+                    let text: String = node.children().filter(|c| c.is_text()).filter_map(|c| c.text()).collect();
+                    Value::Text { tag, text: text.trim().to_owned() }
                 };
                 (name, value)
             })
             .collect();
 
-        Ok(Self { root, tags, elements })
+        Ok(Self { root, elements })
     }
 
     /// Text of a simple element, if present and non-empty.
     pub fn get(&self, name: &str) -> Option<&str> {
         self.elements.iter().find_map(|(n, v)| match v {
-            Value::Text(text) if n == name && !text.is_empty() => Some(text.as_str()),
+            Value::Text { text, .. } if n == name && !text.is_empty() => Some(text.as_str()),
             _ => None,
         })
     }
@@ -75,9 +73,13 @@ impl ComicInfo {
             (Some(i), true) => {
                 self.elements.remove(i);
             }
-            (Some(i), false) => self.elements[i].1 = Value::Text(value.to_owned()),
+            (Some(i), false) => {
+                if let Value::Text { text, .. } = &mut self.elements[i].1 {
+                    *text = value.to_owned();
+                }
+            }
             (None, true) => {}
-            (None, false) => self.elements.push((name.to_owned(), Value::Text(value.to_owned()))),
+            (None, false) => self.elements.push((name.to_owned(), Value::Text { tag: format!("<{name}>"), text: value.to_owned() })),
         }
     }
 
@@ -91,71 +93,65 @@ impl ComicInfo {
         }
         let Some(slot) = self.elements.iter_mut().find(|(name, _)| name == "Pages") else { return };
         let Value::Raw(raw) = &slot.1 else { return };
-        let Ok(doc) = roxmltree::Document::parse(raw) else { return };
-
-        // Attributes other than Image, by each page's new position.
-        let mut pages: Vec<Option<Vec<(String, String)>>> = vec![None; kept.len()];
-        for page in doc.root_element().children().filter(|n| n.has_tag_name("Page")) {
-            let Some(old) = page.attribute("Image").and_then(|i| i.parse::<usize>().ok()) else { continue };
-            if let Some(new) = kept.iter().position(|&k| k == old) {
-                let attributes = page.attributes().filter(|a| a.name() != "Image");
-                pages[new] = Some(attributes.map(|a| (a.name().to_owned(), a.value().to_owned())).collect());
+        // Parse with the original namespace declarations. Edit just Image and
+        // Type in the original page markup so extensions survive reordering.
+        let wrapped = format!("{}{raw}</ComicInfo>", self.root);
+        let Ok(doc) = roxmltree::Document::parse(&wrapped) else { return };
+        let Some(list) = doc.root_element().first_element_child() else { return };
+        let mut pages = vec![None; kept.len()];
+        let mut extra = String::new();
+        let moved_cover = kept.first().is_some_and(|&old| old != 0);
+        for page in list.children().filter(|n| n.is_element()) {
+            let original = &wrapped[page.range()];
+            let Some(old) = page.attribute("Image").and_then(|s| s.parse::<usize>().ok())
+                .filter(|_| page.has_tag_name("Page") && page.tag_name().namespace() == list.tag_name().namespace())
+            else {
+                extra.push_str(original);
+                continue;
+            };
+            let Some(new) = kept.iter().position(|&k| k == old) else { continue };
+            let mut entry = original.to_owned();
+            let offset = page.range().start;
+            for attr in page.attributes().rev() {
+                let change_type = moved_cover && attr.name() == "Type" && (new == 0 || attr.value() == "FrontCover");
+                if attr.namespace().is_none() && (attr.name() == "Image" || change_type) {
+                    let start = entry[..attr.range().start - offset].trim_end().len();
+                    entry.replace_range(start..attr.range().end - offset, "");
+                }
             }
+            let cover = if moved_cover && new == 0 { " Type=\"FrontCover\"" } else { "" };
+            let end = entry.find([' ', '\t', '\r', '\n', '/', '>']).unwrap();
+            entry.insert_str(end, &format!(" Image=\"{new}\"{cover}"));
+            pages[new] = Some(entry);
         }
-
-        if kept.first().is_some_and(|&first| first != 0) {
-            for attributes in pages.iter_mut().flatten() {
-                attributes.retain(|(k, v)| !(k == "Type" && v == "FrontCover"));
-            }
-            let first = pages[0].get_or_insert_with(Vec::new);
-            first.retain(|(k, _)| k != "Type");
-            first.insert(0, ("Type".to_owned(), "FrontCover".to_owned()));
+        if moved_cover && pages[0].is_none() {
+            pages[0] = Some(r#"<Page Image="0" Type="FrontCover" />"#.into());
         }
-
-        let mut xml = String::from("<Pages>\n");
-        for (i, attributes) in pages.iter().enumerate() {
-            let Some(attributes) = attributes else { continue };
-            let _ = write!(xml, "    <Page Image=\"{i}\"");
-            for (name, value) in attributes {
-                let _ = write!(xml, " {name}=\"{}\"", escape(value).replace('"', "&quot;"));
-            }
-            xml.push_str(" />\n");
+        let mut xml = opening_tag(raw);
+        for entry in pages.into_iter().flatten() {
+            let _ = write!(xml, "\n    {entry}");
         }
-        xml.push_str("  </Pages>");
+        let _ = write!(xml, "{extra}\n  </Pages>");
         slot.1 = Value::Raw(xml);
     }
 
     /// Serialises to XML: known fields in ComicRack's order, then unknown
     /// simple elements, then complex elements such as `<Pages>`.
     pub fn to_xml(&self) -> String {
-        let mut known: Vec<_> = self
-            .elements
-            .iter()
-            .filter_map(|(name, value)| match value {
-                Value::Text(text) => fields::order_of(name).map(|order| (order, name, text)),
-                Value::Raw(_) => None,
-            })
-            .collect();
-        known.sort_by_key(|(order, ..)| *order);
-
-        let mut xml = String::from(
-            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
-             <ComicInfo xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\" \
-             xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\n",
-        );
-        if !self.root.is_empty() {
-            xml.truncate(xml.find("<ComicInfo").unwrap());
-            let _ = writeln!(xml, "{}", self.root);
-        }
-        for (_, name, text) in known {
-            write_text_element(&mut xml, name, text, self.tags.get(name));
-        }
-        for (name, value) in &self.elements {
-            if let Value::Text(text) = value
-                && fields::order_of(name).is_none()
-            {
-                write_text_element(&mut xml, name, text, self.tags.get(name));
-            }
+        let mut simple: Vec<_> = self.elements.iter().filter_map(|(name, value)| {
+            let Value::Text { tag, text } = value else { return None };
+            Some((name, tag, text))
+        }).collect();
+        simple.sort_by_key(|(name, ..)| fields::order_of(name).unwrap_or(usize::MAX));
+        let mut xml = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
+        let root = if self.root.is_empty() {
+            r#"<ComicInfo xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#
+        } else {
+            &self.root
+        };
+        let _ = writeln!(xml, "{root}");
+        for (name, tag, text) in simple {
+            let _ = writeln!(xml, "  {tag}{}</{name}>", escape(text));
         }
         for (_, value) in &self.elements {
             if let Value::Raw(raw) = value {
@@ -179,14 +175,6 @@ fn opening_tag(raw: &str) -> String {
         }
     }
     unreachable!("parsed element has an opening tag")
-}
-
-fn write_text_element(xml: &mut String, name: &str, text: &str, tag: Option<&String>) {
-    if let Some(tag) = tag {
-        let _ = writeln!(xml, "  {tag}{}</{name}>", escape(text));
-    } else if !text.is_empty() {
-        let _ = writeln!(xml, "  <{name}>{}</{name}>", escape(text));
-    }
 }
 
 fn escape(text: &str) -> String {
@@ -246,6 +234,17 @@ mod tests {
         info.remap_pages(&[1, 0]);
         assert_eq!(info.get("PageCount"), None, "not added where there wasn't one");
         assert!(!info.to_xml().contains("Pages"));
+    }
+
+    #[test]
+    fn preserves_page_extensions_and_repeated_field_attributes() {
+        let mut info = ComicInfo::parse(r#"<ComicInfo xmlns:e="urn:test"><Custom id="1">a</Custom><Custom id="2">b</Custom><Pages e:key="1"><Page Image="1" e:id="9"><e:Note/></Page></Pages></ComicInfo>"#).unwrap();
+        info.remap_pages(&[1]);
+        let xml = info.to_xml();
+        ComicInfo::parse(&xml).unwrap();
+        assert!(xml.contains(r#"<Custom id="1">a</Custom>"#));
+        assert!(xml.contains(r#"<Custom id="2">b</Custom>"#));
+        assert!(xml.contains(r#"<Page Image="0" Type="FrontCover" e:id="9"><e:Note/></Page>"#));
     }
 
     #[test]
