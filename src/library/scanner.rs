@@ -54,7 +54,7 @@ pub fn start(
             let _ = tx.send(event);
             notify();
         };
-        let result = scan(&db_path, &roots, &send);
+        let result = crate::jobs::run_worker(|| scan(&db_path, &roots, &send));
         send(ScanEvent::Finished(result));
     });
     ScanHandle { events: rx }

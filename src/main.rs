@@ -1,17 +1,15 @@
-mod anilist;
+mod providers;
+use providers::{anilist, comicvine, mangaupdates, metron, suwayomi};
+
 mod app;
 mod archive;
 mod bad_pages;
 mod comicinfo;
-mod comicvine;
 mod convert;
 mod icons;
 mod jobs;
 mod library;
-mod mangaupdates;
-mod metron;
 mod settings;
-mod suwayomi;
 mod theme;
 mod thumbnails;
 mod tidy;

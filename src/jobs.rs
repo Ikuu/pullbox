@@ -89,7 +89,7 @@ where
             notify();
         };
         let progress = |done, current| send(JobEvent::Progress { done, total: paths.len(), current });
-        let result = run(kind, &db_path, &paths, &work, &cancelled, &progress);
+        let result = run_worker(|| run(kind, &db_path, &paths, &work, &cancelled, &progress));
         send(JobEvent::Finished(result));
     });
 
@@ -137,4 +137,15 @@ fn run(
     }
     progress(paths.len(), String::new());
     Ok(report)
+}
+
+// A panic must wake the UI just like a normal completion.
+pub fn run_worker<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("background operation stopped unexpectedly")))
+}
+
+#[test]
+fn reports_worker_panics() {
+    assert!(run_worker::<()>(|| panic!("interrupted")).is_err());
 }
