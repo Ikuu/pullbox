@@ -282,7 +282,7 @@ fn cell_text(key: SortKey, comic: &ComicRecord) -> Cow<'_, str> {
 fn compare(key: SortKey, a: &ComicRecord, b: &ComicRecord) -> Ordering {
     let (ma, mb) = (&a.meta, &b.meta);
     match key {
-        SortKey::File => natural_cmp(&a.file_name(), &b.file_name()),
+        SortKey::File => natural_cmp(&a.display_name(), &b.display_name()),
         SortKey::Series => natural_cmp(&ma.series, &mb.series),
         SortKey::Number => natural_cmp(&ma.number, &mb.number),
         SortKey::Volume => ma.volume.cmp(&mb.volume),

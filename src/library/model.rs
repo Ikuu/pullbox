@@ -78,9 +78,10 @@ pub fn kind_of(roots: &[Root], path: &Path) -> LibraryKind {
 /// One comic file plus the metadata fields shown in the library view.
 #[derive(Clone, Debug)]
 pub struct ComicRecord {
+    pub(crate) search: std::sync::OnceLock<std::sync::Arc<str>>,
     pub path: PathBuf,
     pub size: u64,
-    /// Modification time in seconds since the Unix epoch; used to detect changes.
+    /// Modification time in nanoseconds since the Unix epoch; used to detect changes.
     pub modified: i64,
     /// When the comic first appeared in the library, in seconds since the Unix
     /// epoch. Kept when the file is later rewritten (edited, compressed, …).
@@ -140,6 +141,7 @@ impl ComicRecord {
         };
 
         Self {
+            search: Default::default(),
             path,
             size,
             modified,
@@ -151,11 +153,12 @@ impl ComicRecord {
         }
     }
 
+    pub fn display_name(&self) -> std::borrow::Cow<'_, str> {
+        self.path.file_name().unwrap_or_default().to_string_lossy()
+    }
+
     pub fn file_name(&self) -> String {
-        self.path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default()
+        self.display_name().into_owned()
     }
 
     /// Whether converting to CBZ would change anything (RAR content or a
@@ -184,10 +187,12 @@ impl ComicRecord {
 
     /// Case-insensitive match against the fields a user is likely to search.
     pub fn matches(&self, needle_lower: &str) -> bool {
-        let m = &self.meta;
-        [&self.file_name(), &m.series, &m.title, &m.publisher, &m.writer, &m.story_arc]
-            .iter()
-            .any(|field| field.to_lowercase().contains(needle_lower))
+        // Records are replaced on edits. Cache one string only after the first search.
+        self.search.get_or_init(|| {
+            let m = &self.meta;
+            let fields: [&str; 6] = [&self.display_name(), &m.series, &m.title, &m.publisher, &m.writer, &m.story_arc];
+            fields.join("\0").to_lowercase().into()
+        }).contains(needle_lower)
     }
 }
 

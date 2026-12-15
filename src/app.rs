@@ -64,11 +64,13 @@ pub struct PullboxApp {
     filter: Filter,
     /// Indices into `comics` that pass the filter, in display order.
     visible: Vec<usize>,
+    last_search: String,
     /// Comics added at or after this time (seconds since the Unix epoch)
     /// count as recently added.
     recent_since: i64,
 
     settings: Settings,
+    settings_writer: crate::settings::Writer,
 
     editor: Option<InfoEditor>,
     comicvine_dialog: Option<ComicVineDialog>,
@@ -159,8 +161,10 @@ impl PullboxApp {
                 search: String::new(),
             },
             visible: Vec::new(),
+            last_search: String::new(),
             recent_since: 0,
             settings,
+            settings_writer: crate::settings::Writer::new(ctx.clone()),
             editor: None,
             comicvine_dialog: None,
             anilist_dialog: None,
@@ -456,8 +460,7 @@ impl PullboxApp {
         if ui.add_enabled(in_library, egui::Checkbox::new(&mut details, "Details Pane")).changed() {
             ui.close();
             self.settings.show_details = details;
-            let saved = self.settings.save();
-            self.report_error(saved);
+            self.settings_writer.submit(&self.settings);
         }
         ui.separator();
         let mut pull_list = self.pull_list_open;
@@ -557,7 +560,13 @@ impl PullboxApp {
             self.filter.search.clear();
             self.refresh_visible();
         } else if search.changed() {
-            self.refresh_visible();
+            let needle = self.filter.search.trim().to_lowercase();
+            if needle.starts_with(&self.last_search) {
+                self.visible.retain(|&i| self.comics[i].matches(&needle));
+                self.last_search = needle;
+            } else {
+                self.refresh_visible();
+            }
         }
     }
 
@@ -567,8 +576,7 @@ impl PullboxApp {
         let button = icons::button_toned("documentinfo", "ℹ", "Details", tone).selected(shown).frame_when_inactive(true);
         if ui.add(button).on_hover_text("Show or hide the details pane").clicked() {
             self.settings.show_details = !shown;
-            let saved = self.settings.save();
-            self.report_error(saved);
+            self.settings_writer.submit(&self.settings);
         }
     }
 
@@ -724,8 +732,7 @@ impl PullboxApp {
                 }
                 if response.columns_changed {
                     self.settings.hidden_columns = self.table.hidden_columns();
-                    let saved = self.settings.save();
-                    self.report_error(saved);
+                    self.settings_writer.submit(&self.settings);
                 }
                 response.action
             }
@@ -750,6 +757,9 @@ impl eframe::App for PullboxApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         theme::reload_if_changed(&ctx);
+        while let Some(error) = self.settings_writer.error() {
+            self.report_error(Err(error));
+        }
         self.poll_scan();
         self.poll_job(&ctx);
         self.poll_pull_list();

@@ -449,6 +449,7 @@ mod tests {
 
     fn comic(path: &str, series: &str) -> ComicRecord {
         let mut comic = ComicRecord {
+            search: Default::default(),
             path: PathBuf::from(path),
             size: 1,
             modified: 0,

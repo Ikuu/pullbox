@@ -207,8 +207,7 @@ impl PullboxApp {
             // Saved straight away: ignoring a publisher isn't undone by Cancel.
             if let Some(ignored) = dialog.take_ignored_publishers() {
                 self.settings.comicvine_ignored_publishers = ignored;
-                let saved = self.settings.save();
-                self.report_error(saved);
+                self.settings_writer.submit(&self.settings);
             }
             outcome
         } else if let Some(dialog) = &mut self.anilist_dialog {
@@ -250,8 +249,7 @@ impl PullboxApp {
                 if let Some(series_check) = &mut self.series_check {
                     series_check.set_metron_login(self.settings.metron_login());
                 }
-                let saved = self.settings.save();
-                self.report_error(saved);
+                self.settings_writer.submit(&self.settings);
                 if recent_changed {
                     let reloaded = self.reload();
                     self.report_error(reloaded);

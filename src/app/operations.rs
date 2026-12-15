@@ -106,8 +106,12 @@ impl PullboxApp {
             let tidy = job.tidy;
             self.job = None;
             let mut carry_on = false;
+            let mut changes = None;
             match result {
-                Ok(report) => {
+                Ok(mut report) => {
+                    if report.moved.is_empty() && report.errors.is_empty() {
+                        changes = Some(std::mem::take(&mut report.changes));
+                    }
                     let status = describe_job(kind, &report);
                     let toast = match (report.errors.is_empty(), report.cancelled) {
                         (false, _) => ToastKind::Warning,
@@ -129,7 +133,10 @@ impl PullboxApp {
                 }
                 Err(e) => self.notify(ToastKind::Error, format!("{} failed: {e:#}", kind.title())),
             }
-            let reloaded = self.reload();
+            let reloaded = match changes {
+                Some(changes) => self.apply_edits(changes),
+                None => self.reload(),
+            };
             self.report_error(reloaded);
             if tidy {
                 if carry_on { self.advance_tidy(ctx) } else { self.stop_tidy() }

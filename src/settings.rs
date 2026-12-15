@@ -151,6 +151,66 @@ impl Settings {
     }
 }
 
+/// One writer serialises saves. Dropping the sender drains the last snapshot
+/// before the application exits.
+pub struct Writer {
+    sender: Option<std::sync::mpsc::Sender<Settings>>,
+    errors: std::sync::mpsc::Receiver<anyhow::Error>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Writer {
+    pub fn new(ctx: egui::Context) -> Self {
+        Self::start(ctx, Settings::save)
+    }
+
+    fn start(ctx: egui::Context, save: impl Fn(&Settings) -> Result<()> + Send + 'static) -> Self {
+        let (sender, rx) = std::sync::mpsc::channel::<Settings>();
+        let (tx, errors) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            while let Ok(first) = rx.recv() {
+                let latest = rx.try_iter().last().unwrap_or(first);
+                if let Err(error) = save(&latest) {
+                    eprintln!("settings: {error:#}");
+                    let _ = tx.send(error);
+                    ctx.request_repaint();
+                }
+            }
+        });
+        Self { sender: Some(sender), errors, thread: Some(thread) }
+    }
+
+    pub fn submit(&self, settings: &Settings) {
+        if self.sender.as_ref().unwrap().send(settings.clone()).is_err() {
+            eprintln!("settings writer stopped");
+        }
+    }
+
+    pub fn error(&self) -> Option<anyhow::Error> {
+        self.errors.try_recv().ok()
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        drop(self.sender.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[test]
+fn flushes_last_snapshot_on_close() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let writer = Writer::start(egui::Context::default(), move |s| Ok(tx.send(s.recent_days)?));
+    for recent_days in 1..=50 {
+        writer.submit(&Settings { recent_days, ..Default::default() });
+    }
+    drop(writer);
+    assert_eq!(rx.iter().last(), Some(50));
+}
+
 /// Writes `contents` to a file only the current user can read: it holds the
 /// ComicVine API key and Metron password.
 fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {

@@ -60,11 +60,14 @@ pub fn encode_directory(dir: &Path, options: CompressOptions) -> Result<usize> {
     for src in &images {
         *counts.entry(src.with_extension("avif")).or_insert(0usize) += 1;
     }
-    let replaced: Vec<bool> = images
+    // Each process holds a decoded page and encoder buffers.
+    let workers = rayon::current_num_threads().clamp(1, 4);
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(workers).build()?;
+    let replaced: Vec<bool> = pool.install(|| images
         .par_iter()
         .filter(|src| counts[&src.with_extension("avif")] == 1)
         .map(|src| encode_replacing(src, options))
-        .collect::<Result<_>>()?;
+        .collect::<Result<_>>())?;
 
     Ok(replaced.iter().filter(|&&r| r).count())
 }

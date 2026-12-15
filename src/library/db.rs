@@ -254,6 +254,7 @@ impl Database {
 fn record_from_row(r: &Row) -> rusqlite::Result<ComicRecord> {
     let format: String = r.get(3)?;
     Ok(ComicRecord {
+            search: Default::default(),
         path: PathBuf::from(r.get::<_, String>(0)?),
         size: r.get::<_, i64>(1)? as u64,
         modified: r.get(2)?,

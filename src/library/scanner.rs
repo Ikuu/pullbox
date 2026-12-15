@@ -106,6 +106,13 @@ fn scan(db_path: &Path, roots: &[PathBuf], send: &(dyn Fn(ScanEvent) + Sync)) ->
         );
     }
 
+    // Overlapping roots can enumerate the same file more than once.
+    if roots.len() > 1 {
+        changed.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        changed.dedup_by(|a, b| a.path == b.path);
+        removed.sort_unstable();
+        removed.dedup();
+    }
     let total = changed.len();
     let done = AtomicUsize::new(0);
     let results: Vec<_> = changed

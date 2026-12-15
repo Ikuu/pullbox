@@ -41,8 +41,7 @@ impl PullboxApp {
             && let Some(ignored) = dialog.take_ignored_publishers()
         {
             self.settings.comicvine_ignored_publishers = ignored;
-            let saved = self.settings.save();
-            self.report_error(saved);
+            self.settings_writer.submit(&self.settings);
         }
         let Some(action) = action else { return };
         match action {

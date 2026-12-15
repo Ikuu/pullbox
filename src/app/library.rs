@@ -5,6 +5,25 @@ impl PullboxApp {
     pub(super) fn reload(&mut self) -> Result<()> {
         self.roots = self.db.roots()?;
         self.comics = self.db.all_comics()?;
+        self.rebuild_views()
+    }
+
+    /// In-place jobs already read the final metadata. Reuse it instead of
+    /// reloading every row. A rename or partial failure requires reconciliation.
+    pub(super) fn apply_edits(&mut self, mut changes: HashMap<PathBuf, ComicRecord>) -> Result<()> {
+        for comic in &mut self.comics {
+            if let Some(mut changed) = changes.remove(&comic.path) {
+                changed.added = comic.added;
+                *comic = changed;
+            }
+        }
+        if !changes.is_empty() {
+            return self.reload();
+        }
+        self.rebuild_views()
+    }
+
+    fn rebuild_views(&mut self) -> Result<()> {
         self.recent_since = now_secs() - i64::from(self.settings.recent_days) * 86_400;
         self.tree = FolderTree::build(&self.roots, &self.comics, self.recent_since);
         self.to_tidy = self.db.to_tidy()?;
@@ -77,6 +96,7 @@ impl PullboxApp {
             .filter(|(_, c)| needle.is_empty() || c.matches(&needle))
             .map(|(i, _)| i)
             .collect();
+        self.last_search = needle;
         self.table.sort(&self.comics, &mut self.visible);
     }
 

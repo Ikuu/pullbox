@@ -7,7 +7,7 @@
 
 mod generate;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
@@ -29,7 +29,7 @@ enum Slot {
 /// Thumbnails waiting to be generated, newest last.
 #[derive(Default)]
 struct RequestStack {
-    keys: Mutex<Vec<ThumbKey>>,
+    keys: Mutex<VecDeque<ThumbKey>>,
     available: Condvar,
 }
 
@@ -95,11 +95,14 @@ impl Thumbnails {
     /// The comic's cover thumbnail, or `None` while it loads (or if it can't).
     pub fn get(&mut self, comic: &ComicRecord) -> Option<&egui::TextureHandle> {
         let key = ThumbKey::for_comic(comic);
-        let slot = self.slots.entry(key).or_insert_with_key(|key| {
-            self.requests.push(key.clone());
-            Slot::Pending
-        });
-        match slot {
+        if !self.slots.contains_key(&key) {
+            if let Some(stale) = self.requests.push(key.clone()) {
+                self.slots.remove(&stale);
+            }
+            self.slots.insert(key, Slot::Pending);
+            return None;
+        }
+        match self.slots.get_mut(&key)? {
             Slot::Ready { texture, last_used } => {
                 *last_used = self.frame;
                 Some(texture)
@@ -132,16 +135,18 @@ impl Thumbnails {
 }
 
 impl RequestStack {
-    fn push(&self, key: ThumbKey) {
-        self.keys.lock().unwrap().push(key);
+    fn push(&self, key: ThumbKey) -> Option<ThumbKey> {
+        let mut keys = self.keys.lock().unwrap();
+        keys.push_back(key);
         self.available.notify_one();
+        if keys.len() > MAX_TEXTURES { keys.pop_front() } else { None }
     }
 
     /// Blocks until a request is available, then takes the newest.
     fn pop(&self) -> ThumbKey {
         let mut keys = self.keys.lock().unwrap();
         loop {
-            if let Some(key) = keys.pop() {
+            if let Some(key) = keys.pop_back() {
                 return key;
             }
             keys = self.available.wait(keys).unwrap();

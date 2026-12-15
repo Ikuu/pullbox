@@ -597,6 +597,7 @@ mod tests {
 
     fn comic(path: &str, series: &str, volume: Option<i32>, number: &str, date: (i32, i32)) -> ComicRecord {
         ComicRecord {
+            search: Default::default(),
             path: PathBuf::from(path),
             size: 1,
             modified: 0,

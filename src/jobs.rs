@@ -41,6 +41,7 @@ pub enum JobEvent {
 
 #[derive(Debug, Default)]
 pub struct JobReport {
+    pub changes: std::collections::HashMap<PathBuf, ComicRecord>,
     pub succeeded: usize,
     pub errors: Vec<(PathBuf, String)>,
     /// Comics whose file was replaced by one at another path, e.g. `.cbr` →
@@ -121,6 +122,7 @@ fn run(
             db.save_job(path, &mut record, original)
                 .map_err(|e| anyhow::anyhow!("file saved at {}, library update failed: {e:#}", record.path.display()))?;
             let new_path = record.path.clone();
+            report.changes.insert(new_path.clone(), record);
             Ok((size_after, new_path))
         });
         match result {
