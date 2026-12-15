@@ -5,6 +5,23 @@ section as its GitHub release notes, followed by
 `packaging/release-install.md`. Keep each entry on one line: GitHub shows
 line breaks in release notes as they are.
 
+## Unreleased
+
+### Changes
+- Search reuses indexed text and narrows previous results as you type. Natural sorting avoids temporary strings for issue numbers
+- In-place edits reuse the updated records. Scans and edits run one at a time
+- Save settings in the background and finish pending saves on exit
+- Limit compression to four encoders and prioritise recent cover requests
+- Track file changes at finer precision. The first scan after upgrading may take longer
+
+### Bug Fixes
+- Keep both pages when different source images would share an AVIF filename
+- Verify page counts before replacing archives, stop if directory traversal fails and restore the original if moving the backup to Trash fails
+- Reject outdated page edits when the file size or modification time has changed
+- Preserve XML namespaces, repeated field attributes and extra page metadata when editing ComicInfo.xml
+- Keep metadata for other library folders that differ only in case or overlap a removed folder
+- Save related library changes together and report unexpected worker exits
+
 ## 0.8.0 – 2026-12-09
 
 ### Additions

@@ -121,8 +121,16 @@ A desktop app for managing, tagging and compressing CBZ/CBR comic libraries.
   PNG. AVIF, WebP and GIF pages are never re-encoded, so comics whose pages
   are all in those formats count as already compressed.
 
-When a comic is converted or compressed, its original file is moved to the
-system trash, not deleted.
+Pullbox checks the replacement's page count before installing a conversion,
+compression or page edit. It sends the original to the system trash. For an
+in-place replacement it first keeps a backup beside the comic in a hidden
+`.pullbox-backup-*` directory. If interrupted during replacement, check
+that directory for the original. To recover an in-place edit from Trash,
+copy the original back to the comic's folder manually.
+
+When two pages would both become `001.avif`, Pullbox keeps both originals.
+If another program changes a comic while you're reviewing its pages, reopen
+the editor and review the updated pages before saving.
 
 ## Requirements
 
@@ -246,6 +254,11 @@ Clicking a sidebar entry that's already selected also refreshes it.
 
 Set `PULLBOX_DB` to use a different library database.
 
+The first scan after upgrading from 0.8.0 can take longer. It refreshes
+file timestamps at nanosecond precision, so existing thumbnails and page
+fingerprints may need to be regenerated. Existing library and settings files
+are read automatically. Scans and archive edits run one at a time.
+
 Pullbox used to be called Comic Editor. If you used it under that name, the
 first launch moves your library, settings and thumbnails from the
 `comic-editor` folders, and `install.sh` removes the old launcher entry.
@@ -256,13 +269,17 @@ Building needs the dav1d development files (`libdav1d-dev` on Debian/Ubuntu;
 included in Arch's `dav1d` package).
 
 ```sh
-cargo test                # unit tests, no other tools needed
-cargo test -- --ignored   # the tests that need avifenc or contact ComicVine or AniList
-cargo clippy --all-targets
+cargo test --locked
+cargo clippy --all-targets --locked -- -D warnings
+# Include local AVIF tests. Requires avifenc.
+cargo test --locked -- --include-ignored --skip invalid_key_is_reported --skip finds_a_well_known_series
 ```
 
-GitHub Actions runs clippy and the tests on every push to `main` and on pull
-requests, including the ignored ones except the one that contacts ComicVine.
+CI runs strict Clippy and the local tests. To run the two live provider
+checks separately, use `cargo test --locked -- --ignored invalid_key_is_reported finds_a_well_known_series`.
+
+See [performance measurements](PERFORMANCE.md) for the benchmark fixtures,
+results and instructions to compare two revisions.
 
 ### Releasing
 
