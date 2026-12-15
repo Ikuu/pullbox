@@ -151,3 +151,16 @@ pub fn run_worker<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
 fn reports_worker_panics() {
     assert!(run_worker::<()>(|| panic!("interrupted")).is_err());
 }
+
+#[test]
+fn cancellation_stops_before_the_next_comic() {
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = AtomicBool::new(false);
+    let report = run(JobKind::EditPages, &dir.path().join("library.db"),
+        &["a.cbz".into(), "b.cbz".into()], &|_| {
+            cancel.store(true, Ordering::Relaxed);
+            anyhow::bail!("fixture")
+        }, &cancel, &|_, _| {}).unwrap();
+    assert!(report.cancelled);
+    assert_eq!(report.errors.len(), 1);
+}

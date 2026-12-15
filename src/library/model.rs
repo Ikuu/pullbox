@@ -226,6 +226,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn search_matches_unicode_and_keeps_field_boundaries() {
+        let mut record = ComicRecord::from_summary("foo.cbz".into(), 1, 1, 1,
+            crate::archive::Summary { format: Format::Cbz, page_count: 1, recompressible_pages: 0, comic_info: None });
+        record.meta.series = "Étoile".into();
+        record.meta.title = "Blue".into();
+        assert!(record.matches("étoile"));
+        assert!(record.matches("blue"));
+        assert!(record.matches("foo"));
+        assert!(!record.matches("étoileblue"));
+    }
+
+    #[test]
+    fn distinguishes_same_size_updates_within_a_second() {
+        let file = tempfile::tempfile().unwrap();
+        let stamp = |millis| {
+            file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(millis)).unwrap();
+            file_stamp(&file.metadata().unwrap())
+        };
+        assert_ne!(stamp(1100), stamp(1800));
+    }
+
+    #[test]
     fn the_innermost_library_folder_decides_the_kind() {
         let root = |path: &str, kind| Root { path: PathBuf::from(path), kind };
         let roots = [root("/lib", LibraryKind::Comic), root("/lib/manga", LibraryKind::Manga)];

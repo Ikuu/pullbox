@@ -17,5 +17,5 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --all-targets --locked -- -D warnings
-      # Everything except the test that contacts ComicVine.
-      - run: cargo test --locked -- --include-ignored --skip invalid_key_is_reported
+      # Keep live provider requests out of CI.
+      - run: cargo test --locked -- --include-ignored --skip invalid_key_is_reported --skip finds_a_well_known_series

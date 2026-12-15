@@ -154,6 +154,18 @@ impl RequestStack {
     }
 }
 
+#[test]
+fn evicts_old_requests_and_serves_the_latest_first() {
+    let stack = RequestStack::default();
+    let key = |size| ThumbKey { path: "test.cbz".into(), size, modified: 0 };
+    for n in 0..MAX_TEXTURES {
+        assert!(stack.push(key(n as u64)).is_none());
+    }
+    let latest = key(MAX_TEXTURES as u64);
+    assert_eq!(stack.push(latest.clone()), Some(key(0)));
+    assert_eq!(stack.pop(), latest);
+}
+
 struct Worker {
     requests: Arc<RequestStack>,
     results: Sender<(ThumbKey, Option<egui::ColorImage>)>,

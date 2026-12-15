@@ -82,7 +82,7 @@ pub fn spawn(db_path: PathBuf, logins: Logins, targets: Vec<Target>, notify: imp
             let _ = tx.send(event);
             notify();
         };
-        let error = run(&db_path, &logins, &targets, &stopped, &send).err();
+        let error = crate::jobs::run_worker(|| run(&db_path, &logins, &targets, &stopped, &send)).err();
         send(CheckEvent::Finished { error: error.map(|e| format!("{e:#}")) });
     });
     CheckHandle { events, stop }
