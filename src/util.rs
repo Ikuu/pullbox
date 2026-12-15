@@ -123,44 +123,39 @@ pub fn lower_ext(path: &Path) -> String {
 }
 
 /// Compare strings the way a human would: `Issue 2` sorts before `Issue 10`.
-pub fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let mut a = a.chars().peekable();
-    let mut b = b.chars().peekable();
-    loop {
-        match (a.peek().copied(), b.peek().copied()) {
-            (None, None) => return Ordering::Equal,
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
-                let na = take_number(&mut a);
-                let nb = take_number(&mut b);
-                // Compare by magnitude first (ignoring leading zeros), then digits.
-                let ta = na.trim_start_matches('0');
-                let tb = nb.trim_start_matches('0');
-                let ord = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb));
-                if ord != Ordering::Equal {
-                    return ord;
-                }
-            }
-            (Some(x), Some(y)) => {
-                let ord = x.to_lowercase().cmp(y.to_lowercase());
-                if ord != Ordering::Equal {
-                    return ord;
-                }
-                a.next();
-                b.next();
-            }
+pub fn natural_cmp(mut a: &str, mut b: &str) -> Ordering {
+    if a == b {
+        return Ordering::Equal;
+    }
+    while let (Some(&x), Some(&y)) = (a.as_bytes().first(), b.as_bytes().first()) {
+        let order = if x.is_ascii_digit() && y.is_ascii_digit() {
+            // Compare unbounded numbers by magnitude without parsing or allocating.
+            let left = take_number(&mut a);
+            let right = take_number(&mut b);
+            left.len().cmp(&right.len()).then_with(|| left.cmp(right))
+        } else if x.is_ascii() && y.is_ascii() {
+            a = &a[1..];
+            b = &b[1..];
+            x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase())
+        } else {
+            let left = a.chars().next().unwrap();
+            let right = b.chars().next().unwrap();
+            a = &a[left.len_utf8()..];
+            b = &b[right.len_utf8()..];
+            left.to_lowercase().cmp(right.to_lowercase())
+        };
+        if order != Ordering::Equal {
+            return order;
         }
     }
+    a.len().cmp(&b.len())
 }
 
-fn take_number(chars: &mut std::iter::Peekable<std::str::Chars>) -> String {
-    let mut digits = String::new();
-    while let Some(c) = chars.peek().copied().filter(char::is_ascii_digit) {
-        digits.push(c);
-        chars.next();
-    }
-    digits
+fn take_number<'a>(text: &mut &'a str) -> &'a str {
+    let end = text.bytes().position(|c| !c.is_ascii_digit()).unwrap_or(text.len());
+    let (digits, rest) = text.split_at(end);
+    *text = rest;
+    digits.trim_start_matches('0')
 }
 
 /// Open the system file manager at `dir`.
@@ -208,6 +203,9 @@ mod tests {
 
     #[test]
     fn natural_ordering() {
+        assert_eq!(natural_cmp("Ä 02話", "ä 2話"), Ordering::Equal);
+        assert_eq!(natural_cmp("a0", "a000"), Ordering::Equal);
+        assert_eq!(natural_cmp("9", "1000000000000000000000000000000"), Ordering::Less);
         assert_eq!(natural_cmp("Issue 2", "Issue 10"), Ordering::Less);
         assert_eq!(natural_cmp("issue 002", "Issue 2"), Ordering::Equal);
         assert_eq!(natural_cmp("a", "B"), Ordering::Less);
