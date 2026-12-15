@@ -18,7 +18,7 @@ const PREVIEW_WIDTH: f32 = 380.0;
 
 pub enum PageEditorOutcome {
     /// Keep these pages, in this order; the first is the cover.
-    Save { path: PathBuf, pages: Vec<String> },
+    Save { path: PathBuf, stamp: crate::library::FileStamp, pages: Vec<String> },
     Cancel,
     /// Add these pages to the bad page list. `errors` says which pages
     /// couldn't be added, and why.
@@ -39,6 +39,7 @@ impl Page {
 }
 
 pub struct PageEditor {
+    stamp: crate::library::FileStamp,
     path: PathBuf,
     pages: Vec<Page>,
     original: Vec<String>,
@@ -62,11 +63,13 @@ impl PageEditor {
     /// Opens the comic at `path`. `known` is the bad page list; pages that
     /// look like one are marked, and removed too if `remove_bad`.
     pub fn open(path: &Path, ctx: &egui::Context, known: Vec<BadPage>, remove_bad: bool) -> anyhow::Result<Self> {
+        let stamp = crate::convert::version(path)?;
         let names = archive::page_names(path)?;
         if names.is_empty() {
             anyhow::bail!("{} has no pages", path.display());
         }
         Ok(Self {
+            stamp,
             path: path.to_path_buf(),
             pages: names.iter().map(|name| Page::new(name)).collect(),
             images: PageImages::load(path, &names, ctx),
@@ -330,7 +333,7 @@ impl PageEditor {
                     .add_enabled(can_save, egui::Button::new("Save"))
                     .on_disabled_hover_text(if kept == 0 { "A comic needs at least one page" } else { "Nothing has changed" });
                 if save.clicked() {
-                    outcome = Some(PageEditorOutcome::Save { path: self.path.clone(), pages: self.kept() });
+                    outcome = Some(PageEditorOutcome::Save { stamp: self.stamp, path: self.path.clone(), pages: self.kept() });
                 }
                 if ui.button("Cancel").clicked() {
                     outcome = Some(PageEditorOutcome::Cancel);
@@ -432,6 +435,7 @@ mod tests {
 
     fn editor(names: &[&str]) -> PageEditor {
         PageEditor {
+            stamp: (0, 0),
             path: PathBuf::from("test.cbz"),
             pages: names.iter().map(|n| Page::new(n)).collect(),
             original: names.iter().map(|n| (*n).to_owned()).collect(),

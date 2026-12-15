@@ -730,13 +730,16 @@ impl PullboxApp {
     fn show_page_editor(&mut self, ctx: &egui::Context) {
         let Some(editor) = &mut self.page_editor else { return };
         match editor.show(ctx) {
-            Some(PageEditorOutcome::Save { path, pages }) => {
+            Some(PageEditorOutcome::Save { path, stamp, pages }) => {
                 self.page_editor = None;
                 if self.job_running() {
                     return;
                 }
                 let rewrite = Rewrite { pages: Some(pages), remove_junk: false };
-                let work = move |path: &Path| ComicRecord::load(&convert::rewrite_cbz(path, &rewrite)?);
+                let work = move |path: &Path| {
+                    convert::check_version(path, stamp)?;
+                    ComicRecord::load(&convert::rewrite_cbz(path, &rewrite)?)
+                };
                 self.start_job(ctx, JobKind::EditPages, vec![path], work);
             }
             Some(PageEditorOutcome::Cancel) => self.page_editor = None,
@@ -828,11 +831,13 @@ impl PullboxApp {
     }
 
     /// Rewrites comics keeping only the pages given for each.
-    fn remove_bad_pages(&mut self, ctx: &egui::Context, removals: Vec<(PathBuf, Vec<String>)>) {
+    fn remove_bad_pages(&mut self, ctx: &egui::Context, removals: Vec<(PathBuf, (crate::library::FileStamp, Vec<String>))>) {
         let paths: Vec<PathBuf> = removals.iter().map(|(path, _)| path.clone()).collect();
-        let kept: HashMap<PathBuf, Vec<String>> = removals.into_iter().collect();
+        let kept: HashMap<_, _> = removals.into_iter().collect();
         let work = move |path: &Path| {
-            let pages = kept.get(path).cloned();
+            let (stamp, names) = &kept[path];
+            convert::check_version(path, *stamp)?;
+            let pages = Some(names.clone());
             ComicRecord::load(&convert::rewrite_cbz(path, &Rewrite { pages, remove_junk: false })?)
         };
         self.start_job(ctx, JobKind::RemoveBadPages, paths, work);

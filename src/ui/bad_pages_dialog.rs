@@ -50,7 +50,7 @@ pub enum BadPagesOutcome {
     /// Open the page editor, with the bad pages it finds removed.
     EditPages(PathBuf),
     /// Rewrite these comics keeping only these pages.
-    Remove(Vec<(PathBuf, Vec<String>)>),
+    Remove(Vec<(PathBuf, (FileStamp, Vec<String>))>),
     /// Tidy Up: go on without removing anything.
     Continue,
     /// Take this page off the bad page list.
@@ -106,7 +106,7 @@ pub struct BadPagesDialog {
     /// Indices into `comics`, in file name order.
     order: Vec<usize>,
     /// The pages of comics opened in the review, or why they couldn't be read.
-    names: HashMap<usize, Result<Vec<String>, String>>,
+    names: HashMap<usize, Result<(FileStamp, Vec<String>), String>>,
     /// The comic open in the review.
     review: Option<Review>,
     /// The user picked the comic open in the review, rather than it being
@@ -318,7 +318,7 @@ impl BadPagesDialog {
     fn page_names(&self, i: usize) -> Option<Vec<&str>> {
         match (self.scanned.get(&i), self.names.get(&i)) {
             (Some(scanned), _) => Some(scanned.pages.iter().map(|p| p.name.as_str()).collect()),
-            (None, Some(Ok(names))) => Some(names.iter().map(String::as_str).collect()),
+            (None, Some(Ok((_, names)))) => Some(names.iter().map(String::as_str).collect()),
             _ => None,
         }
     }
@@ -361,12 +361,16 @@ impl BadPagesDialog {
 
     /// The comics to rewrite and the pages each keeps: those with a page to
     /// remove, unless every page would go.
-    fn removals(&self) -> Vec<(PathBuf, Vec<String>)> {
+    fn removals(&self) -> Vec<(PathBuf, (FileStamp, Vec<String>))> {
         self.order
             .iter()
             .filter(|&&i| !self.removing.contains(&self.comics[i]) && !self.to_remove(i).is_empty())
-            .map(|&i| (self.comics[i].clone(), self.kept(i)))
-            .filter(|(_, kept)| !kept.is_empty())
+            .filter_map(|&i| {
+                let stamp = self.names.get(&i).and_then(|r| r.as_ref().ok()).map(|v| v.0)
+                    .or_else(|| self.scanned.get(&i).map(|s| s.stamp))?;
+                Some((self.comics[i].clone(), (stamp, self.kept(i))))
+            })
+            .filter(|(_, (_, kept))| !kept.is_empty())
             .collect()
     }
 
@@ -616,13 +620,13 @@ impl BadPagesDialog {
         let path = &self.comics[comic];
         if !self.names.contains_key(&comic) {
             let names = match self.scanned.get(&comic) {
-                Some(scanned) => Ok(scanned.pages.iter().map(|p| p.name.clone()).collect()),
-                None => archive::page_names(path).map_err(|e| format!("{e:#}")),
+                Some(scanned) => Ok((scanned.stamp, scanned.pages.iter().map(|p| p.name.clone()).collect())),
+                None => crate::convert::version(path).and_then(|stamp| archive::page_names(path).map(|names| (stamp, names))).map_err(|e| format!("{e:#}")),
             };
             self.names.insert(comic, names);
         }
         let images = match &self.names[&comic] {
-            Ok(names) => Some(PageImages::load(path, names, ctx)),
+            Ok((_, names)) => Some(PageImages::load(path, names, ctx)),
             Err(_) => None,
         };
         self.review = Some(Review { comic, images, picks: PagePicks::default() });
@@ -706,7 +710,7 @@ impl BadPagesDialog {
             return;
         };
         let names: Vec<String> = match self.names.get(&comic) {
-            Some(Ok(names)) => names.clone(),
+            Some(Ok((_, names))) => names.clone(),
             Some(Err(e)) => {
                 ui.colored_label(theme::palette().negative, format!("Its pages can't be read: {e}"));
                 return;
@@ -859,7 +863,7 @@ impl BadPagesDialog {
     /// Remove the pages and go on, go on without, or stop tidying.
     fn review_footer(&self, ui: &mut egui::Ui) -> Option<BadPagesOutcome> {
         let removals = self.removals();
-        let pages: usize = removals.iter().map(|(path, kept)| {
+        let pages: usize = removals.iter().map(|(path, (_, kept))| {
             let i = self.comics.iter().position(|c| c == path).unwrap_or_default();
             self.page_names(i).map_or(0, |names| names.len() - kept.len())
         }).sum();
@@ -1019,7 +1023,7 @@ mod tests {
         assert_eq!(found, [(Path::new("/c/a.cbz"), &[(0, 1)][..]), (Path::new("/c/b.cbz"), &[(2, 1)][..])]);
         assert_eq!(d.kept(d.findings[1].comic), ["01.jpg", "02.jpg"]);
         assert!(d.kept(d.findings[0].comic).is_empty(), "every page is bad, so it's left alone");
-        assert_eq!(d.removals(), [(PathBuf::from("/c/b.cbz"), vec!["01.jpg".to_owned(), "02.jpg".to_owned()])]);
+        assert_eq!(d.removals(), [(PathBuf::from("/c/b.cbz"), ((1, 1), vec!["01.jpg".to_owned(), "02.jpg".to_owned()]))]);
 
         // Not really bad: kept.
         d.unticked.insert((PathBuf::from("/c/b.cbz"), "zz.jpg".to_owned()));
@@ -1044,7 +1048,7 @@ mod tests {
         // Not really bad: kept.
         d.set_removed(b, "zz.jpg", false);
         assert_eq!(d.kept(b), ["02.jpg", "zz.jpg"]);
-        assert_eq!(d.removals(), [(PathBuf::from("/c/b.cbz"), vec!["02.jpg".to_owned(), "zz.jpg".to_owned()])]);
+        assert_eq!(d.removals(), [(PathBuf::from("/c/b.cbz"), ((1, 1), vec!["02.jpg".to_owned(), "zz.jpg".to_owned()]))]);
 
         d.set_removed(b, "01.jpg", false);
         d.set_removed(b, "zz.jpg", true);
@@ -1059,9 +1063,9 @@ mod tests {
         // The bad page list is empty, so nothing is checked.
         let mut d = BadPagesDialog::new("test".into(), comics, Vec::new(), PathBuf::from("/nonexistent/library.db"), &ctx);
         assert!(d.removals().is_empty());
-        d.names.insert(0, Ok(vec!["01.jpg".into(), "02.jpg".into(), "credits.jpg".into()]));
+        d.names.insert(0, Ok(((1, 1), vec!["01.jpg".into(), "02.jpg".into(), "credits.jpg".into()])));
         d.set_removed(0, "credits.jpg", true);
-        assert_eq!(d.removals(), [(PathBuf::from("/c/new.cbz"), vec!["01.jpg".to_owned(), "02.jpg".to_owned()])]);
+        assert_eq!(d.removals(), [(PathBuf::from("/c/new.cbz"), ((1, 1), vec!["01.jpg".to_owned(), "02.jpg".to_owned()]))]);
     }
 
     #[test]

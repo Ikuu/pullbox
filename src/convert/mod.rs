@@ -17,6 +17,16 @@ pub use avif::{CompressOptions, check_avifenc};
 pub use rewrite::Rewrite;
 
 use crate::archive;
+use crate::library::{FileStamp, file_stamp};
+
+pub fn version(path: &Path) -> Result<FileStamp> {
+    Ok(file_stamp(&fs::metadata(path)?))
+}
+
+pub fn check_version(path: &Path, expected: FileStamp) -> Result<()> {
+    anyhow::ensure!(version(path)? == expected, "comic changed on disk, reopen it before saving");
+    Ok(())
+}
 
 /// Disposes of an original once its replacement is ready.
 type Dispose = fn(&Path) -> Result<()>;
@@ -43,34 +53,42 @@ pub fn rewrite_cbz(path: &Path, rewrite: &Rewrite) -> Result<PathBuf> {
 }
 
 fn rewrite_cbz_with(path: &Path, rewrite: &Rewrite, dispose: Dispose) -> Result<PathBuf> {
-    replace_with(path, dispose, |out| rewrite::write(path, rewrite, out))
+    let stamp = version(path)?;
+    let pages = match &rewrite.pages {
+        Some(names) => names.len(),
+        None => archive::page_names(path)?.len(),
+    };
+    replace_with(path, stamp, pages, dispose, |out| rewrite::write(path, rewrite, out))
 }
 
 fn convert_to_cbz_with(path: &Path, dispose: Dispose) -> Result<PathBuf> {
+    let stamp = version(path)?;
+    let pages = archive::read_summary(path)?.page_count as usize;
     let work = tempfile::tempdir()?;
     archive::extract_all(path, work.path())?;
-    replace_with_cbz(path, work.path(), dispose)
+    replace_with(path, stamp, pages, dispose, |out| archive::pack_directory(work.path(), out))
 }
 
 fn compress_avif_with(path: &Path, options: CompressOptions, dispose: Dispose) -> Result<PathBuf> {
+    let stamp = version(path)?;
+    let pages = archive::read_summary(path)?.page_count as usize;
     let work = tempfile::tempdir()?;
     archive::extract_all(path, work.path())?;
 
     if avif::encode_directory(work.path(), options)? == 0 {
         return Ok(path.to_path_buf());
     }
-    replace_with_cbz(path, work.path(), dispose)
+    replace_with(path, stamp, pages, dispose, |out| archive::pack_directory(work.path(), out))
 }
 
-/// Packs `dir` into `<original stem>.cbz` beside `original`, then disposes of
-/// `original`. Returns the new path.
-fn replace_with_cbz(original: &Path, dir: &Path, dispose: Dispose) -> Result<PathBuf> {
-    replace_with(original, dispose, |out| archive::pack_directory(dir, out))
-}
-
-/// Writes `<original stem>.cbz` beside `original` with `write`, then
-/// disposes of `original`. Returns the new path.
-fn replace_with(original: &Path, dispose: Dispose, write: impl FnOnce(&mut fs::File) -> Result<()>) -> Result<PathBuf> {
+/// Check the replacement and source before making any visible changes.
+fn replace_with(
+    original: &Path,
+    stamp: FileStamp,
+    pages: usize,
+    dispose: Dispose,
+    write: impl FnOnce(&mut fs::File) -> Result<()>,
+) -> Result<PathBuf> {
     let target = original.with_extension("cbz");
     let parent = original.parent().context("file has no parent directory")?;
     let mut temp = tempfile::Builder::new()
@@ -80,14 +98,27 @@ fn replace_with(original: &Path, dispose: Dispose, write: impl FnOnce(&mut fs::F
     write(temp.as_file_mut())?;
     temp.as_file().set_permissions(fs::metadata(original)?.permissions())?;
 
+    temp.as_file().sync_all()?;
+    let actual = archive::page_names(temp.path())?.len();
+    anyhow::ensure!(pages > 0 && pages == actual, "expected {pages} pages, found {actual}");
+    check_version(original, stamp)?;
     if target == original {
-        // Replacing in place: the original has to go first. Moving it to the
-        // trash and renaming the new file can't fail between them in practice,
-        // but say where the original went if it does.
-        dispose(original)?;
-        temp.persist(&target).with_context(|| {
-            format!("failed to save {} (the original was already moved to the trash)", target.display())
-        })?;
+        // Keep the original at its public path until the atomic rename succeeds.
+        let backup_dir = tempfile::Builder::new().prefix(".pullbox-backup-").tempdir_in(parent)?;
+        let backup = backup_dir.path().join(original.file_name().context("missing filename")?);
+        if fs::hard_link(original, &backup).is_err() {
+            fs::copy(original, &backup)?;
+            fs::File::open(&backup)?.sync_all()?;
+        }
+        check_version(original, stamp)?;
+        temp.persist(&target)?;
+        if let Err(error) = dispose(&backup) {
+            if let Err(rollback) = fs::rename(&backup, original) {
+                let saved = backup_dir.keep();
+                anyhow::bail!("trash failed: {error:#}. Restore failed: {rollback}. Check {}", saved.display());
+            }
+            return Err(error.context("restored original comic"));
+        }
         return Ok(target);
     }
 
@@ -161,6 +192,32 @@ mod tests {
         assert!(convert_to_cbz_with(&cbr, fail).is_err());
         assert!(cbr.exists());
         assert!(!dir.path().join("a.cbz").exists(), "the new copy must be removed");
+    }
+
+    #[test]
+    fn failed_trash_restores_in_place_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let cbz = dir.path().join("a.cbz");
+        make_comic(&cbz);
+        let original = fs::read(&cbz).unwrap();
+        let rewrite = Rewrite { pages: Some(vec!["001.jpg".into()]), remove_junk: false };
+        assert!(rewrite_cbz_with(&cbz, &rewrite, |_| anyhow::bail!("no trash")).is_err());
+        assert_eq!(fs::read(&cbz).unwrap(), original);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn refuses_stale_edits_and_incomplete_archives() {
+        let dir = tempfile::tempdir().unwrap();
+        let cbz = dir.path().join("a.cbz");
+        make_comic(&cbz);
+        let stamp = version(&cbz).unwrap();
+        assert!(replace_with(&cbz, stamp, 4, delete, |mut out| {
+            std::io::copy(&mut fs::File::open(&cbz)?, &mut out)?;
+            Ok(())
+        }).is_err());
+        fs::write(&cbz, "changed").unwrap();
+        assert!(check_version(&cbz, stamp).is_err());
     }
 
     #[test]
