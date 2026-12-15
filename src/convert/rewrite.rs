@@ -76,7 +76,9 @@ pub(super) fn write(path: &Path, rewrite: &Rewrite, out: &mut File) -> Result<()
                 info.remap_pages(&kept);
                 let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
                 writer.start_file(comicinfo::FILE_NAME, options)?;
-                writer.write_all(info.to_xml().as_bytes())?;
+                let xml = info.to_xml();
+                roxmltree::Document::parse(&xml).context("invalid generated ComicInfo.xml")?;
+                writer.write_all(xml.as_bytes())?;
             }
             // Kept as it is rather than lost.
             Err(_) => {

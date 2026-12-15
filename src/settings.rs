@@ -154,18 +154,11 @@ impl Settings {
 /// Writes `contents` to a file only the current user can read: it holds the
 /// ComicVine API key and Metron password.
 fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        options.mode(0o600);
-        // `mode` only applies to new files; tighten one saved by older builds.
-        if path.exists() {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-        }
-    }
-    options.open(path)?.write_all(contents)
+    let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+    temp.write_all(contents)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path)?;
+    Ok(())
 }
 
 /// Where the settings are saved (e.g. `~/.config/pullbox/settings.json`).

@@ -48,13 +48,21 @@ pub fn check_avifenc() -> Result<()> {
 pub fn encode_directory(dir: &Path, options: CompressOptions) -> Result<usize> {
     let images: Vec<PathBuf> = WalkDir::new(dir)
         .into_iter()
-        .filter_map(Result::ok)
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
         .filter(|e| e.file_type().is_file() && archive::is_recompressible(e.path()))
         .map(walkdir::DirEntry::into_path)
         .collect();
 
+    // Reserve destinations before spawning workers. Keep both originals
+    // when different extensions would map to the same page.
+    let mut counts = std::collections::HashMap::new();
+    for src in &images {
+        *counts.entry(src.with_extension("avif")).or_insert(0usize) += 1;
+    }
     let replaced: Vec<bool> = images
         .par_iter()
+        .filter(|src| counts[&src.with_extension("avif")] == 1)
         .map(|src| encode_replacing(src, options))
         .collect::<Result<_>>()?;
 
@@ -143,6 +151,18 @@ mod tests {
         let path = dir.join("001.png");
         image.save(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn skips_colliding_output_names() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["001.jpg", "001.png"] {
+            fs::write(dir.path().join(name), name).unwrap();
+        }
+        assert_eq!(encode_directory(dir.path(), CompressOptions::default()).unwrap(), 0);
+        for name in ["001.jpg", "001.png"] {
+            assert_eq!(fs::read_to_string(dir.path().join(name)).unwrap(), name);
+        }
     }
 
     #[test]

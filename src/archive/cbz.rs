@@ -76,7 +76,8 @@ pub fn extract_all(path: &Path, dest: &Path) -> Result<()> {
 pub fn pack_directory(dir: &Path, out: &mut File) -> Result<()> {
     let mut files: Vec<_> = walkdir::WalkDir::new(dir)
         .into_iter()
-        .filter_map(Result::ok)
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
         .filter(|e| e.file_type().is_file())
         .map(walkdir::DirEntry::into_path)
         .collect();
@@ -103,6 +104,7 @@ pub fn pack_directory(dir: &Path, out: &mut File) -> Result<()> {
 /// Rewrites the archive with a new ComicInfo.xml. Other entries are copied
 /// without recompression, and the original is replaced atomically.
 pub fn write_comic_info(path: &Path, xml: &str) -> Result<()> {
+    roxmltree::Document::parse(xml).context("invalid generated ComicInfo.xml")?;
     let original = File::open(path)?;
     let permissions = original.metadata()?.permissions();
     let mut archive = ZipArchive::new(BufReader::new(original)).context("not a valid zip archive")?;

@@ -22,6 +22,8 @@ enum Value {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ComicInfo {
+    root: String,
+    tags: std::collections::HashMap<String, String>,
     elements: Vec<(String, Value)>,
 }
 
@@ -31,22 +33,26 @@ impl ComicInfo {
         let xml = xml.trim_start_matches('\u{feff}');
         let doc = roxmltree::Document::parse(xml).context("invalid ComicInfo.xml")?;
 
+        let root = opening_tag(&xml[doc.root_element().range()]);
+        let mut tags = std::collections::HashMap::new();
         let elements = doc
             .root_element()
             .children()
             .filter(roxmltree::Node::is_element)
             .map(|node| {
-                let name = node.tag_name().name().to_owned();
-                let value = if node.children().any(|c| c.is_element()) {
+                let tag = opening_tag(&xml[node.range()]);
+                let name = tag[1..].split(['>', ' ', '\n', '\r', '\t']).next().unwrap().to_owned();
+                let value = if name.contains(':') || node.children().any(|c| c.is_element()) {
                     Value::Raw(xml[node.range()].to_owned())
                 } else {
+                    tags.insert(name.clone(), tag);
                     Value::Text(node.text().unwrap_or_default().trim().to_owned())
                 };
                 (name, value)
             })
             .collect();
 
-        Ok(Self { elements })
+        Ok(Self { root, tags, elements })
     }
 
     /// Text of a simple element, if present and non-empty.
@@ -137,14 +143,18 @@ impl ComicInfo {
              <ComicInfo xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\" \
              xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\n",
         );
+        if !self.root.is_empty() {
+            xml.truncate(xml.find("<ComicInfo").unwrap());
+            let _ = writeln!(xml, "{}", self.root);
+        }
         for (_, name, text) in known {
-            write_text_element(&mut xml, name, text);
+            write_text_element(&mut xml, name, text, self.tags.get(name));
         }
         for (name, value) in &self.elements {
             if let Value::Text(text) = value
                 && fields::order_of(name).is_none()
             {
-                write_text_element(&mut xml, name, text);
+                write_text_element(&mut xml, name, text, self.tags.get(name));
             }
         }
         for (_, value) in &self.elements {
@@ -157,8 +167,24 @@ impl ComicInfo {
     }
 }
 
-fn write_text_element(xml: &mut String, name: &str, text: &str) {
-    if !text.is_empty() {
+// Preserve namespace declarations and attribute spelling from the parsed XML.
+fn opening_tag(raw: &str) -> String {
+    let mut quote = None;
+    for (i, c) in raw.char_indices() {
+        match (quote, c) {
+            (Some(q), _) if q == c => quote = None,
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '>') => return format!("{}>", raw[..i].trim_end_matches('/')),
+            _ => {}
+        }
+    }
+    unreachable!("parsed element has an opening tag")
+}
+
+fn write_text_element(xml: &mut String, name: &str, text: &str, tag: Option<&String>) {
+    if let Some(tag) = tag {
+        let _ = writeln!(xml, "  {tag}{}</{name}>", escape(text));
+    } else if !text.is_empty() {
         let _ = writeln!(xml, "  <{name}>{}</{name}>", escape(text));
     }
 }
@@ -220,6 +246,15 @@ mod tests {
         info.remap_pages(&[1, 0]);
         assert_eq!(info.get("PageCount"), None, "not added where there wasn't one");
         assert!(!info.to_xml().contains("Pages"));
+    }
+
+    #[test]
+    fn keeps_extensions_and_attributes() {
+        let mut info = ComicInfo::parse(r#"<ComicInfo xmlns:ext="urn:test"><Series label="a>b">A</Series><ext:Custom><ext:Child/></ext:Custom></ComicInfo>"#).unwrap();
+        info.set("Series", "B");
+        let xml = info.to_xml();
+        assert!(xml.contains(r#"<Series label="a>b">B</Series>"#));
+        assert_eq!(ComicInfo::parse(&xml).unwrap().get("Series"), Some("B"));
     }
 
     #[test]
