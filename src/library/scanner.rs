@@ -69,7 +69,7 @@ struct Candidate {
 }
 
 fn scan(db_path: &Path, roots: &[PathBuf], send: &(dyn Fn(ScanEvent) + Sync)) -> Result<ScanReport> {
-    let mut db = Database::open(db_path)?;
+    let db = Database::open(db_path)?;
     let mut report = ScanReport::default();
     let mut changed = Vec::new();
     let mut removed = Vec::new();
@@ -130,12 +130,9 @@ fn scan(db_path: &Path, roots: &[PathBuf], send: &(dyn Fn(ScanEvent) + Sync)) ->
         }
     }
 
-    db.apply_changes(&records, &removed)?;
     let to_tidy: Vec<PathBuf> = records.iter().filter(|r| new.contains(&r.path)).map(|r| r.path.clone()).collect();
-    db.add_to_tidy(&to_tidy)?;
-    for root in roots.iter().filter(|r| !report.unavailable.contains(r)) {
-        db.set_root_scanned(root)?;
-    }
+    let available: Vec<_> = roots.iter().filter(|r| !report.unavailable.contains(r)).cloned().collect();
+    db.save_scan(&records, &removed, &to_tidy, &available)?;
     report.updated = records.len();
     report.removed = removed.len();
     report.to_tidy = to_tidy.len();

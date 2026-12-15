@@ -316,14 +316,16 @@ impl Database {
 
     /// Removes a root folder and every cached comic beneath it.
     pub fn remove_root(&self, path: &Path) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
         let path = path_str(path)?;
-        self.conn.execute("DELETE FROM roots WHERE path = ?1", [path])?;
-        self.conn
-            .execute("DELETE FROM comics WHERE path LIKE ?1 ESCAPE '\\'", [prefix_pattern(path)])?;
-        for table in COMIC_DATA_TABLES {
-            self.conn
-                .execute(&format!("DELETE FROM {table} WHERE path LIKE ?1 ESCAPE '\\'"), [prefix_pattern(path)])?;
+        tx.execute("DELETE FROM roots WHERE path = ?1", [path])?;
+        for table in std::iter::once("comics").chain(COMIC_DATA_TABLES) {
+            tx.execute(&format!(
+                "DELETE FROM {table} WHERE instr(path, ?1) = 1 AND NOT EXISTS
+                 (SELECT 1 FROM roots r WHERE instr({table}.path, rtrim(r.path, ?2) || ?2) = 1)"
+            ), [directory_prefix(path), std::path::MAIN_SEPARATOR_STR.to_owned()])?;
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -766,12 +768,10 @@ impl Database {
         Ok(paths)
     }
 
-    pub fn add_to_tidy(&mut self, paths: &[PathBuf]) -> Result<()> {
-        let tx = self.conn.transaction()?;
+    fn add_to_tidy(&self, paths: &[PathBuf]) -> Result<()> {
         for path in paths {
-            tx.execute("INSERT OR IGNORE INTO to_tidy (path) VALUES (?1)", [path_str(path)?])?;
+            self.conn.execute("INSERT OR IGNORE INTO to_tidy (path) VALUES (?1)", [path_str(path)?])?;
         }
-        tx.commit()?;
         Ok(())
     }
 
@@ -803,9 +803,9 @@ impl Database {
     pub fn stamps_under(&self, root: &Path) -> Result<HashMap<PathBuf, FileStamp>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT path, size, modified FROM comics WHERE path LIKE ?1 ESCAPE '\\'")?;
+            .prepare("SELECT path, size, modified FROM comics WHERE instr(path, ?1) = 1")?;
         let stamps = stmt
-            .query_map([prefix_pattern(path_str(root)?)], |r| {
+            .query_map([directory_prefix(path_str(root)?)], |r| {
                 Ok((
                     PathBuf::from(r.get::<_, String>(0)?),
                     (r.get::<_, i64>(1)? as u64, r.get(2)?),
@@ -826,8 +826,42 @@ impl Database {
 
     /// Inserts or updates `upserts` and deletes `removed` in one transaction.
     /// A comic already in the library keeps its original `added` time.
+    #[cfg(test)]
     pub fn apply_changes(&mut self, upserts: &[ComicRecord], removed: &[PathBuf]) -> Result<()> {
         let tx = self.conn.transaction()?;
+        Self::write_changes(&tx, upserts, removed)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn save_job(&self, old: &Path, record: &mut ComicRecord, original_size: Option<u64>) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut removed = Vec::new();
+        if old != record.path {
+            record.added = self.added(old)?.unwrap_or(record.added);
+            self.move_comic_data(old, &record.path)?;
+            removed.push(old.to_owned());
+        }
+        if let Some(size) = original_size {
+            self.record_original_size(&record.path, size)?;
+        }
+        Self::write_changes(&tx, std::slice::from_ref(record), &removed)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn save_scan(&self, records: &[ComicRecord], removed: &[PathBuf], tidy: &[PathBuf], roots: &[PathBuf]) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        Self::write_changes(&tx, records, removed)?;
+        self.add_to_tidy(tidy)?;
+        for root in roots {
+            self.set_root_scanned(root)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn write_changes(tx: &Connection, upserts: &[ComicRecord], removed: &[PathBuf]) -> Result<()> {
         {
             let mut upsert = tx.prepare(
                 "INSERT OR REPLACE INTO comics
@@ -870,7 +904,6 @@ impl Database {
                 }
             }
         }
-        tx.commit()?;
         Ok(())
     }
 }
@@ -907,15 +940,9 @@ fn path_str(path: &Path) -> Result<&str> {
         .with_context(|| format!("path is not valid UTF-8: {}", path.display()))
 }
 
-/// LIKE pattern matching everything strictly beneath `dir`.
-fn prefix_pattern(dir: &str) -> String {
+fn directory_prefix(dir: &str) -> String {
     let sep = std::path::MAIN_SEPARATOR;
-    let prefix = format!("{}{sep}", dir.trim_end_matches(sep));
-    let escaped = prefix
-        .replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_");
-    format!("{escaped}%")
+    format!("{}{sep}", dir.trim_end_matches(sep))
 }
 
 #[cfg(test)]
@@ -926,6 +953,25 @@ mod tests {
     fn record(path: &str, added: i64) -> ComicRecord {
         let summary = Summary { format: Format::Cbz, page_count: 1, recompressible_pages: 1, comic_info: None };
         ComicRecord::from_summary(PathBuf::from(path), 1, 1, added, summary)
+    }
+
+    #[test]
+    fn folder_operations_respect_case_and_overlapping_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(&dir.path().join("library.db")).unwrap();
+        for root in ["/Books", "/books", "/books/keep"] {
+            db.add_root(Path::new(root), LibraryKind::Comic).unwrap();
+        }
+        for path in ["/Books/a.cbz", "/books/b.cbz", "/books/keep/c.cbz"] {
+            db.set_collects(Path::new(path), "1-3").unwrap();
+            db.apply_changes(&[record(path, 1)], &[]).unwrap();
+        }
+        assert_eq!(db.stamps_under(Path::new("/Books")).unwrap().len(), 1);
+        db.remove_root(Path::new("/books")).unwrap();
+        assert_eq!(db.all_comics().unwrap().len(), 2);
+        let collects = db.all_collects().unwrap();
+        assert!(collects.contains_key(Path::new("/Books/a.cbz")));
+        assert!(collects.contains_key(Path::new("/books/keep/c.cbz")));
     }
 
     #[test]

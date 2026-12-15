@@ -191,9 +191,12 @@ impl ComicRecord {
     }
 }
 
-/// Size and modification time (seconds since the Unix epoch) of a file.
+/// Size and modification time (nanoseconds since the Unix epoch) of a file.
 pub fn file_stamp(meta: &Metadata) -> (u64, i64) {
-    (meta.len(), epoch_secs(meta.modified()))
+    let modified = meta.modified().ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|d| i64::try_from(d.as_nanos()).ok()).unwrap_or_default();
+    (meta.len(), modified)
 }
 
 /// Best guess at when a file was put in the library: its creation time, or

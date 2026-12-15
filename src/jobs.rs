@@ -104,7 +104,7 @@ fn run(
     cancel: &AtomicBool,
     progress: &dyn Fn(usize, String),
 ) -> Result<JobReport> {
-    let mut db = Database::open(db_path)?;
+    let db = Database::open(db_path)?;
     let mut report = JobReport::default();
 
     for (i, path) in paths.iter().enumerate() {
@@ -117,18 +117,10 @@ fn run(
         let size_before = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         let result = work(path).and_then(|mut record| {
             let size_after = record.size;
-            let mut removed = Vec::new();
-            if record.path != *path {
-                // Still the same comic: keep when it was added.
-                record.added = db.added(path)?.unwrap_or(record.added);
-                db.move_comic_data(path, &record.path)?;
-                removed.push(path.clone());
-            }
-            if kind == JobKind::CompressAvif && size_before > 0 {
-                db.record_original_size(&record.path, size_before)?;
-            }
+            let original = (kind == JobKind::CompressAvif && size_before > 0).then_some(size_before);
+            db.save_job(path, &mut record, original)
+                .map_err(|e| anyhow::anyhow!("file saved at {}, library update failed: {e:#}", record.path.display()))?;
             let new_path = record.path.clone();
-            db.apply_changes(&[record], &removed)?;
             Ok((size_after, new_path))
         });
         match result {
