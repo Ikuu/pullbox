@@ -214,6 +214,16 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_roots_visit_each_comic_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("books");
+        let nested = root.join("series");
+        write_comic(&nested.join("one.cbz"));
+        let report = scan(&dir.path().join("library.db"), &[root, nested], &|_| {}).unwrap();
+        assert_eq!(report.updated, 1);
+    }
+
+    #[test]
     fn skips_hidden_files_and_folders() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join(".library");

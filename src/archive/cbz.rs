@@ -106,7 +106,9 @@ pub fn pack_directory(dir: &Path, out: &mut File) -> Result<()> {
 pub fn write_comic_info(path: &Path, xml: &str) -> Result<()> {
     roxmltree::Document::parse(xml).context("invalid generated ComicInfo.xml")?;
     let original = File::open(path)?;
-    let permissions = original.metadata()?.permissions();
+    let metadata = original.metadata()?;
+    let stamp = crate::library::file_stamp(&metadata);
+    let permissions = metadata.permissions();
     let mut archive = ZipArchive::new(BufReader::new(original)).context("not a valid zip archive")?;
 
     let dir = path.parent().context("archive has no parent directory")?;
@@ -126,6 +128,8 @@ pub fn write_comic_info(path: &Path, xml: &str) -> Result<()> {
     }
 
     temp.as_file().set_permissions(permissions)?;
+    temp.as_file().sync_all()?;
+    crate::convert::check_version(path, stamp)?;
     temp.persist(path)?;
     Ok(())
 }

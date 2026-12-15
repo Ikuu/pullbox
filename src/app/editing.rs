@@ -42,10 +42,12 @@ impl PullboxApp {
         let targets = edits.iter().map(|(path, _)| path.clone()).collect();
         let edits: HashMap<PathBuf, FieldValues> = edits.into_iter().collect();
         let work = move |path: &Path| {
+            let stamp = convert::version(path)?;
             let mut info = archive::read_comic_info(path)?;
             for (name, value) in edits.get(path).into_iter().flatten() {
                 info.set(name, value);
             }
+            convert::check_version(path, stamp)?;
             archive::write_comic_info(path, &info)?;
             ComicRecord::load(path)
         };

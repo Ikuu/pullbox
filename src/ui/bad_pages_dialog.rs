@@ -230,17 +230,26 @@ impl BadPagesDialog {
     /// ones whose bad pages were just removed.
     pub fn library_changed(&mut self, comics: &[ComicRecord]) {
         let stamps: HashMap<&Path, FileStamp> = comics.iter().map(|c| (c.path.as_path(), (c.size, c.modified))).collect();
-        let changed: Vec<usize> = self
+        let mut changed: HashSet<usize> = self
             .scanned
             .iter()
             .filter(|(i, scanned)| stamps.get(self.comics[**i].as_path()) != Some(&scanned.stamp))
             .map(|(i, _)| *i)
             .collect();
+        changed.extend(self.names.iter().filter_map(|(&i, result)| {
+            let (stamp, _) = result.as_ref().ok()?;
+            (stamps.get(self.comics[i].as_path()) != Some(stamp)).then_some(i)
+        }));
         if changed.is_empty() {
             return;
         }
         for i in changed {
             self.scanned.remove(&i);
+            self.names.remove(&i);
+            if self.review.as_ref().is_some_and(|r| r.comic == i) {
+                self.review = None;
+            }
+            self.added.retain(|(path, _)| *path != self.comics[i]);
             self.removing.remove(&self.comics[i]);
             self.unticked.retain(|(path, _)| *path != self.comics[i]);
         }

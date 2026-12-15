@@ -46,7 +46,9 @@ impl Database {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
 
         let db = Self { conn };
+        let migration = db.conn.unchecked_transaction()?;
         db.migrate()?;
+        migration.commit()?;
         Ok(db)
     }
 
@@ -297,6 +299,22 @@ mod tests {
     fn record(path: &str, added: i64) -> ComicRecord {
         let summary = Summary { format: Format::Cbz, page_count: 1, recompressible_pages: 1, comic_info: None };
         ComicRecord::from_summary(PathBuf::from(path), 1, 1, added, summary)
+    }
+
+    #[test]
+    fn rolls_back_related_data_if_the_record_cannot_be_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(&dir.path().join("library.db")).unwrap();
+        let old = Path::new("/lib/old.cbr");
+        db.apply_changes(&[record("/lib/old.cbr", 1)], &[]).unwrap();
+        db.set_collects(old, "1-3").unwrap();
+        db.conn.execute_batch("CREATE TRIGGER fail_save BEFORE INSERT ON comics
+            BEGIN SELECT RAISE(ABORT, 'test failure'); END;").unwrap();
+        let mut new = record("/lib/old.cbz", 2);
+        assert!(db.save_job(old, &mut new, Some(10)).is_err());
+        assert_eq!(db.all_comics().unwrap()[0].path, old);
+        assert_eq!(db.all_collects().unwrap()[old], "1-3");
+        assert!(db.original_sizes().unwrap().is_empty());
     }
 
     #[test]
