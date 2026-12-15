@@ -5,7 +5,7 @@ section as its GitHub release notes, followed by
 `packaging/release-install.md`. Keep each entry on one line: GitHub shows
 line breaks in release notes as they are.
 
-## Unreleased
+## 0.9.0 – 2026-12-15
 
 ### Changes
 - Search reuses indexed text and narrows previous results as you type. Natural sorting avoids temporary strings for issue numbers
