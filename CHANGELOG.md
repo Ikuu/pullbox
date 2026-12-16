@@ -5,7 +5,7 @@ section as its GitHub release notes, followed by
 `packaging/release-install.md`. Keep each entry on one line: GitHub shows
 line breaks in release notes as they are.
 
-## Unreleased
+## 0.10.0 – 2026-12-16
 
 ### Additions
 - Pullbox watches library folders for new downloads and refreshes automatically once changes settle
