@@ -17,9 +17,11 @@ use walkdir::WalkDir;
 
 use super::db::Database;
 use super::model::{ComicRecord, added_time, file_stamp};
+use super::watch::LibraryWatch;
 use crate::archive;
 
 pub enum ScanEvent {
+    Watching(LibraryWatch),
     Progress { done: usize, total: usize },
     Finished(Result<ScanReport>),
 }
@@ -46,7 +48,8 @@ pub struct ScanHandle {
 pub fn start(
     db_path: PathBuf,
     roots: Vec<PathBuf>,
-    notify: impl Fn() + Send + Sync + 'static,
+    install_watch: bool,
+    notify: impl Fn() + Clone + Send + Sync + 'static,
 ) -> ScanHandle {
     let (tx, rx) = channel();
     thread::spawn(move || {
@@ -54,7 +57,12 @@ pub fn start(
             let _ = tx.send(event);
             notify();
         };
-        let result = crate::jobs::run_worker(|| scan(&db_path, &roots, &send));
+        let result = crate::jobs::run_worker(|| {
+            if install_watch {
+                send(ScanEvent::Watching(LibraryWatch::new(&roots, notify.clone())));
+            }
+            scan(&db_path, &roots, &send)
+        });
         send(ScanEvent::Finished(result));
     });
     ScanHandle { events: rx }
@@ -114,6 +122,12 @@ fn scan(db_path: &Path, roots: &[PathBuf], send: &(dyn Fn(ScanEvent) + Sync)) ->
         removed.dedup();
     }
     let total = changed.len();
+    if total > 0 {
+        send(ScanEvent::Progress { done: 0, total });
+    }
+    // Keep progress moving for small batches without waking the UI for
+    // every single archive during a large import.
+    let interval = (total / 100).clamp(1, 25);
     let done = AtomicUsize::new(0);
     let results: Vec<_> = changed
         .into_par_iter()
@@ -122,7 +136,7 @@ fn scan(db_path: &Path, roots: &[PathBuf], send: &(dyn Fn(ScanEvent) + Sync)) ->
                 .map(|summary| ComicRecord::from_summary(c.path.clone(), c.size, c.modified, c.added, summary))
                 .map_err(|e| (c.path, format!("{e:#}")));
             let done = done.fetch_add(1, Ordering::Relaxed) + 1;
-            if done.is_multiple_of(25) || done == total {
+            if done.is_multiple_of(interval) || done == total {
                 send(ScanEvent::Progress { done, total });
             }
             result
@@ -190,7 +204,7 @@ fn find_comics(root: &Path) -> Found {
 
 /// Dotfiles: hidden folders like `.Trash-1000`, macOS `._name.cbz` resource
 /// forks, and this app's own temporary `.pullbox-*` files.
-fn is_hidden(name: &OsStr) -> bool {
+pub(super) fn is_hidden(name: &OsStr) -> bool {
     name.as_encoded_bytes().starts_with(b".")
 }
 
@@ -211,6 +225,41 @@ mod tests {
         let mut zip = zip::ZipWriter::new(fs::File::create(path).unwrap());
         zip.start_file("001.jpg", zip::write::SimpleFileOptions::default()).unwrap();
         zip.finish().unwrap();
+    }
+
+    #[test]
+    fn watches_nested_downloads_and_reports_even_a_small_batch() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("library.db");
+        let root = dir.path().join("comics");
+        let series = root.join("series");
+        write_comic(&series.join("old.cbz"));
+        let db = Database::open(&db_path).unwrap();
+        db.add_root(&root, crate::library::LibraryKind::Comic).unwrap();
+        let (wake, wakes) = channel();
+        let handle = start(db_path.clone(), vec![root.clone()], true, move || { let _ = wake.send(()); });
+        let next = || {
+            wakes.recv_timeout(Duration::from_secs(5)).unwrap();
+            handle.events.try_recv().unwrap()
+        };
+        let ScanEvent::Watching(watch) = next() else { panic!("watch before walking") };
+        assert!(matches!(next(), ScanEvent::Progress { done: 0, total: 1 }));
+        assert!(matches!(next(), ScanEvent::Progress { done: 1, total: 1 }));
+        assert!(matches!(next(), ScanEvent::Finished(Ok(_))));
+        assert!(!watch.pending(), "the scan itself must not trigger a refresh");
+
+        let download = series.join("new.cbz");
+        let temp = series.join("new.cbz.part");
+        write_comic(&temp);
+        fs::rename(temp, &download).unwrap();
+        wakes.recv_timeout(Duration::from_secs(5)).expect("download wakes up the UI");
+        assert!(watch.pending());
+        assert!(watch.deadline().unwrap() > std::time::Instant::now());
+        assert!(!watch.begin_scan());
+        let (report, _) = scan_paths(&db_path, &root);
+        assert_eq!(report.to_tidy, 1);
+        assert_eq!(db.to_tidy().unwrap(), HashSet::from([download]));
     }
 
     #[test]

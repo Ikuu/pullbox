@@ -1,4 +1,5 @@
 use super::*;
+use std::time::{Duration, Instant};
 
 impl PullboxApp {
     /// Rescans every library folder.
@@ -12,6 +13,24 @@ impl PullboxApp {
         if self.job_running() || self.modal_open() {
             return;
         }
+        self.begin_scan(ctx, folder, false);
+    }
+
+    pub(super) fn poll_watch(&mut self, ctx: &egui::Context) {
+        let Some(deadline) = self.watch.as_ref().and_then(LibraryWatch::deadline) else { return };
+        let wait = deadline.saturating_duration_since(Instant::now());
+        if !wait.is_zero() {
+            ctx.request_repaint_after(wait);
+        } else if self.busy_reason().is_some() || self.modal_open() || self.tidy.is_some() || self.quit_when_idle {
+            // Keep the request pending, without a "wait for the job" toast.
+            ctx.request_repaint_after(Duration::from_secs(1));
+        } else {
+            self.begin_scan(ctx, None, true);
+        }
+    }
+
+    fn begin_scan(&mut self, ctx: &egui::Context, folder: Option<PathBuf>, automatic: bool) {
+        let install_watch = folder.is_none() && self.watch.as_ref().is_none_or(LibraryWatch::begin_scan);
         let (folders, label) = match folder {
             Some(folder) => {
                 let name = folder.file_name().unwrap_or(folder.as_os_str()).to_string_lossy().into_owned();
@@ -23,9 +42,8 @@ impl PullboxApp {
             return;
         }
         let ctx = ctx.clone();
-        let handle = scanner::start(self.db_path.clone(), folders, move || ctx.request_repaint());
-        self.scan = Some(ScanProgress { handle, done: 0, total: 0 });
-        self.status = label;
+        let handle = scanner::start(self.db_path.clone(), folders, install_watch, move || ctx.request_repaint());
+        self.scan = Some(ScanProgress { handle, label, automatic, done: 0, total: 0 });
     }
 
     pub(super) fn poll_scan(&mut self) {
@@ -41,8 +59,9 @@ impl PullboxApp {
                 }
             };
             match event {
+                ScanEvent::Watching(watch) => self.watch = Some(watch),
                 ScanEvent::Progress { done, total } => {
-                    scan.done = done;
+                    scan.done = scan.done.max(done);
                     scan.total = total;
                 }
                 ScanEvent::Finished(result) => {
@@ -53,10 +72,16 @@ impl PullboxApp {
         }
 
         if let Some(result) = finished {
+            let automatic = scan.automatic;
             self.scan = None;
             let scanned = result.is_ok();
             match result {
                 Ok(report) => {
+                    // Our own edits also generate file events. Leave the job
+                    // summary and any problems alone if nothing changed.
+                    if automatic && report.updated == 0 && report.removed == 0 && report.errors.is_empty() {
+                        return;
+                    }
                     let mut status = describe_scan(&report);
                     if report.to_tidy > 0 {
                         status += &format!(", {} new to tidy", report.to_tidy);

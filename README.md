@@ -219,10 +219,17 @@ cargo run --release
    info, look them up (on ComicVine, or AniList for manga), convert them or
    compress them.
 
-The library is rescanned on every launch. Only new or changed files are read
-again, so this is quick. Hidden files and folders (names starting with `.`)
-are skipped. If a library folder can't be found, for example on a drive that
-isn't mounted, its comics stay in the library until it's back.
+Pullbox scans the library at launch and watches library folders and their
+subfolders while it's open. When files change, it waits for two quiet seconds
+before scanning again. A refresh waits for any edits or Tidy Up to finish.
+**Recently Added** and **To Tidy** show when a refresh is pending and how
+the scan is progressing. Both lists update when the scan finishes.
+
+Only new or changed files are read again. Hidden files and folders (names
+starting with `.`) are skipped. If a library folder can't be found, for
+example on a drive that isn't mounted, its comics stay in the library until
+it's back. On network drives that don't report changes, press **F5** from
+Recently Added or To Tidy to refresh the library.
 
 When a scan or job can't process some comics, the status bar shows a
 **⚠ problems** link. Click it to see which files failed and why.

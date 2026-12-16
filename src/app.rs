@@ -20,6 +20,7 @@ use crate::convert::{self, CompressOptions, Rewrite};
 use crate::jobs::{self, JobEvent, JobHandle, JobKind, JobReport};
 use crate::library::scanner::{self, ScanEvent, ScanHandle, ScanReport};
 use crate::library::series_check::{self, MetronFacts};
+use crate::library::watch::LibraryWatch;
 use crate::library::{ComicRecord, Database, LibraryKind, Root, kind_of, pull_list, stats};
 use crate::ui::{
     ALREADY_COMPRESSED, AboutDialog, AddFolderDialog, AddFolderOutcome, AniListDialog, AniListTarget, BadPagesDialog, BadPagesOutcome, ComicAction, ComicGrid, ComicTable, ComicVineDialog, ComicVineTarget, ComicView, CompressDialog, CompressOutcome,
@@ -103,6 +104,7 @@ pub struct PullboxApp {
     compress_options: CompressOptions,
 
     scan: Option<ScanProgress>,
+    watch: Option<LibraryWatch>,
     job: Option<JobProgress>,
     status: String,
     toasts: Toasts,
@@ -124,6 +126,8 @@ struct Filter {
 
 struct ScanProgress {
     handle: ScanHandle,
+    label: String,
+    automatic: bool,
     done: usize,
     total: usize,
 }
@@ -187,6 +191,7 @@ impl PullboxApp {
             tree_reveal: None,
             compress_options: CompressOptions::default(),
             scan: None,
+            watch: None,
             job: None,
             status: String::new(),
             toasts: Toasts::default(),
@@ -240,7 +245,7 @@ impl PullboxApp {
         kind_of(&self.roots, path)
     }
 
-    fn remove_root(&mut self, root: &Path) {
+    fn remove_root(&mut self, ctx: &egui::Context, root: &Path) {
         if self.job_running() { return; }
         self.report_error(self.db.remove_root(root));
         if self.filter.scope.folder().is_some_and(|f| f.starts_with(root)) {
@@ -248,6 +253,7 @@ impl PullboxApp {
         }
         let reloaded = self.reload();
         self.report_error(reloaded);
+        self.start_scan(ctx);
     }
 
     /// Replaces the list offered by the status bar's problems link.
@@ -293,7 +299,7 @@ impl PullboxApp {
             }
             TreeAction::Follow { series, follow } => self.set_following(ctx, &series, follow),
             TreeAction::StoryArcs(folder) => self.open_story_arcs(&folder),
-            TreeAction::RemoveRoot(root) => self.remove_root(&root),
+            TreeAction::RemoveRoot(root) => self.remove_root(ctx, &root),
             TreeAction::SetKind(root, kind) => self.set_root_kind(&root, kind),
             TreeAction::OpenInFileManager(dir) => self.open_dir(&dir),
         }
@@ -656,7 +662,7 @@ impl PullboxApp {
                         ui.add(icon);
                     }
                 }
-                ui.label(&self.status);
+                ui.label(self.scan.as_ref().map_or(&self.status, |scan| &scan.label));
             });
         });
     }
@@ -680,6 +686,32 @@ impl PullboxApp {
         });
     }
 
+    /// Show scan activity in the two views people check for downloads.
+    /// Returns true if the notice takes the place of an empty view.
+    fn scan_notice(&self, ui: &mut egui::Ui) -> bool {
+        let text = match &self.scan {
+            Some(scan) if scan.total == 0 => "Looking for new comics…".to_owned(),
+            Some(scan) if scan.done == scan.total => "Updating library…".to_owned(),
+            Some(scan) => format!("Reading comics… {} of {}", scan.done, scan.total),
+            None if self.watch.as_ref().is_some_and(LibraryWatch::pending) => "Library changes detected. Refresh pending…".to_owned(),
+            None => return false,
+        };
+        if self.visible.is_empty() {
+            ui.vertical_centered(|ui| {
+                ui.add_space(ui.available_height() / 3.0);
+                ui.spinner();
+                ui.heading(text);
+            });
+        } else {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.strong(text);
+            });
+            ui.separator();
+        }
+        self.visible.is_empty()
+    }
+
     /// The To Tidy page: Tidy Up at the top, the comics' covers below.
     fn show_to_tidy(&mut self, ui: &mut egui::Ui) -> Option<ComicAction> {
         let shown: Vec<&ComicRecord> = self.visible.iter().map(|&i| &self.comics[i]).collect();
@@ -701,6 +733,9 @@ impl PullboxApp {
             }
             None => None,
         };
+        if self.scan_notice(ui) {
+            return action;
+        }
         if counts.comics == 0 {
             to_tidy_page::empty_hint(ui);
             return action;
@@ -767,6 +802,7 @@ impl eframe::App for PullboxApp {
         if !self.modal_open() && ctx.input(|i| i.key_pressed(egui::Key::F5)) {
             self.refresh(&ctx, self.filter.scope.folder().map(Path::to_path_buf));
         }
+        self.poll_watch(&ctx);
 
         let panel_fill = ui.visuals().panel_fill;
         let bar = |margin: egui::Margin| egui::Frame::new().fill(panel_fill).inner_margin(margin);
@@ -858,6 +894,9 @@ impl eframe::App for PullboxApp {
             if to_tidy {
                 let page = egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 8, top: 8, bottom: 0 });
                 actions.extend(page.show(ui, |ui| self.show_to_tidy(ui)).inner);
+                return;
+            }
+            if self.filter.scope == Scope::Recent && self.scan_notice(ui) {
                 return;
             }
             actions.extend(self.comic_view(ui, self.view_mode));

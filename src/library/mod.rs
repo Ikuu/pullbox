@@ -4,6 +4,7 @@ mod db;
 mod model;
 pub mod metron_check;
 pub mod scanner;
+pub mod watch;
 pub mod pull_check;
 pub mod pull_list;
 pub mod series_check;

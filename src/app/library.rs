@@ -3,7 +3,11 @@ use super::*;
 impl PullboxApp {
     /// Reloads everything from the database and rebuilds derived views.
     pub(super) fn reload(&mut self) -> Result<()> {
-        self.roots = self.db.roots()?;
+        let roots = self.db.roots()?;
+        if !self.roots.iter().map(|r| &r.path).eq(roots.iter().map(|r| &r.path)) {
+            self.watch = None;
+        }
+        self.roots = roots;
         self.comics = self.db.all_comics()?;
         self.rebuild_views()
     }

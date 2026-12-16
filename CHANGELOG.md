@@ -5,6 +5,12 @@ section as its GitHub release notes, followed by
 `packaging/release-install.md`. Keep each entry on one line: GitHub shows
 line breaks in release notes as they are.
 
+## Unreleased
+
+### Additions
+- Pullbox watches library folders for new downloads and refreshes automatically once changes settle
+- Recently Added and To Tidy show pending refreshes and scan progress. An empty To Tidy waits until the scan finishes before saying “All tidy”
+
 ## 0.9.0 – 2026-12-15
 
 ### Changes
