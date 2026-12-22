@@ -4,11 +4,16 @@
 
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::Result;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-const USER_AGENT: &str = concat!("pullbox/", env!("CARGO_PKG_VERSION"));
+use super::http::{Http, Service, ServiceError};
+
+/// The user's own server, so there's no limit to keep to. It can be slow
+/// when it has to ask a source for chapters.
+static SERVICE: Service =
+    Service::new("the Suwayomi server", Duration::ZERO, &[], Duration::ZERO, Duration::from_secs(60));
 /// Chapters fetched per manga, highest numbered first: plenty to cover
 /// what's new since the library's newest.
 const CHAPTERS: usize = 60;
@@ -123,7 +128,7 @@ struct GraphQlError {
 }
 
 pub struct Client {
-    agent: ureq::Agent,
+    http: Http,
     login: Login,
     /// Once logged in.
     token: Option<String>,
@@ -131,13 +136,8 @@ pub struct Client {
 
 impl Client {
     pub fn new(login: Login) -> Self {
-        let config = ureq::Agent::config_builder()
-            .user_agent(USER_AGENT)
-            .timeout_global(Some(Duration::from_secs(60)))
-            .http_status_as_error(false)
-            .build();
         let login = Login { url: login.url.trim().trim_end_matches('/').to_owned(), ..login };
-        Self { agent: ureq::Agent::new_with_config(config), login, token: None }
+        Self { http: Http::new(&SERVICE), login, token: None }
     }
 
     /// The manga in the library.
@@ -184,39 +184,42 @@ impl Client {
     fn query<T: DeserializeOwned>(&mut self, query: &str, variables: serde_json::Value) -> Result<T> {
         if self.token.is_none() && !self.login.username.is_empty() {
             let variables = serde_json::json!({ "username": self.login.username, "password": self.login.password });
-            let data: LoginData = self.send(LOGIN, variables).map_err(|e| {
-                // A wrong password comes back as a GraphQL error.
-                if e.to_string().starts_with("Suwayomi error") { e.context("Suwayomi didn't accept the username and password") } else { e }
+            // A wrong password comes back as a GraphQL error.
+            let data: LoginData = self.send(LOGIN, variables)?.map_err(|message| {
+                ServiceError::Login(format!("Suwayomi didn't accept the username and password: {message}"))
             })?;
             self.token = Some(data.login.access_token);
         }
-        self.send(query, variables)
+        self.send(query, variables)?.map_err(|message| anyhow::anyhow!("Suwayomi error: {message}"))
     }
 
-    fn send<T: DeserializeOwned>(&mut self, query: &str, variables: serde_json::Value) -> Result<T> {
+    /// The inner error is one the server gave for this query.
+    fn send<T: DeserializeOwned>(&self, query: &str, variables: serde_json::Value) -> Result<Result<T, String>> {
         if self.login.url.is_empty() {
-            bail!("no Suwayomi server address in Settings");
+            return Err(ServiceError::Unavailable("no Suwayomi server address in Settings".to_owned()).into());
         }
         let body = serde_json::json!({ "query": query, "variables": variables });
-        let mut request = self.agent.post(format!("{}/api/graphql", self.login.url)).header("Accept", "application/json");
-        if let Some(token) = &self.token {
-            request = request.header("Authorization", &format!("Bearer {token}"));
-        }
-        let mut response = request.send_json(&body).context("could not reach the Suwayomi server")?;
+        let mut response = self.http.send(|agent| {
+            let mut request = agent.post(format!("{}/api/graphql", self.login.url)).header("Accept", "application/json");
+            if let Some(token) = &self.token {
+                request = request.header("Authorization", &format!("Bearer {token}"));
+            }
+            request.send_json(&body)
+        })?;
         let status = response.status().as_u16();
         let parsed: Option<Response<T>> = response.body_mut().read_json().ok();
         // Its messages carry a Java stack trace after the first line.
         let message = parsed.as_ref().and_then(|r| r.errors.first()).map(|e| e.message.lines().next().unwrap_or_default().to_owned());
-        match (status, parsed, message) {
-            (_, _, Some(message)) if message.contains("Unauthorized") => {
-                bail!("Suwayomi needs a username and password (Settings), or didn't accept them")
-            }
-            (200, Some(Response { data: Some(data), .. }), None) => Ok(data),
-            (_, _, Some(message)) => bail!("Suwayomi error: {message}"),
-            (401 | 403, ..) => bail!("Suwayomi needs a username and password (Settings), or didn't accept them"),
-            (200, ..) => bail!("unexpected response from Suwayomi; is the address right?"),
-            (status, ..) => bail!("Suwayomi returned HTTP {status}"),
+        let login = || ServiceError::Login("Suwayomi needs a username and password (Settings), or didn't accept them".to_owned());
+        Err(match (status, parsed, message) {
+            (200, Some(Response { data: Some(data), .. }), None) => return Ok(Ok(data)),
+            (_, _, Some(message)) if message.contains("Unauthorized") => login(),
+            (_, _, Some(message)) => return Ok(Err(message)),
+            (401 | 403, ..) => login(),
+            (200, ..) => ServiceError::Unavailable("unexpected response from Suwayomi; is the address right?".to_owned()),
+            (status, ..) => ServiceError::Unavailable(format!("Suwayomi returned HTTP {status}")),
         }
+        .into())
     }
 }
 

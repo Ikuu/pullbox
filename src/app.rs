@@ -6,11 +6,18 @@ mod tidy_up;
 mod tracking;
 mod dialogs;
 mod library;
+mod modals;
+mod reading;
+#[cfg(test)]
+mod tests;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
+
+use modals::Modal;
+use reading::{InfoReading, ReadFor};
 
 use crate::anilist::MangaLookup;
 use crate::archive::{self, Format};
@@ -25,7 +32,7 @@ use crate::library::{ComicRecord, Database, LibraryKind, Root, kind_of, pull_lis
 use crate::ui::{
     ALREADY_COMPRESSED, AboutDialog, AddFolderDialog, AddFolderOutcome, AniListDialog, AniListTarget, BadPagesDialog, BadPagesOutcome, ComicAction, ComicGrid, ComicTable, ComicVineDialog, ComicVineTarget, ComicView, CompressDialog, CompressOutcome,
     DetailsPane, EditorOutcome, ErrorsDialog, FieldValues, FolderTree, HealthDialog, HealthOutcome, InfoEditor, PageEditor,
-    MetronAccess, MetronFillDialog, MetronFillOutcome, PageEditorOutcome, PullListOutcome, PullListView, QuitOutcome, Scope, ScrapeOutcome,
+    LookupDialog, MetronAccess, MetronFillDialog, MetronFillOutcome, PageEditorOutcome, PullListOutcome, PullListView, QuitOutcome, Scope, ScrapeOutcome,
     ArcsOutcome, Selection, SeriesCheckDialog, SeriesCheckOutcome, SettingsDialog, SettingsOutcome, StatsDialog,
     StoryArcsDialog, DetailsItem, DetailsOutcome, DetailsReview, TidyAction, TidyJobStatus, TidyView, TidyWindow, ToastKind, Toasts,
     TreeAction, comic_grid, progress_bar,
@@ -73,19 +80,13 @@ pub struct PullboxApp {
     settings: Settings,
     settings_writer: crate::settings::Writer,
 
-    editor: Option<InfoEditor>,
-    comicvine_dialog: Option<ComicVineDialog>,
-    anilist_dialog: Option<AniListDialog>,
-    metron_fill: Option<MetronFillDialog>,
-    /// The ComicVine or AniList dialog was opened from the editor and fills
-    /// its form instead of saving.
-    lookup_fills_editor: bool,
-    settings_dialog: Option<SettingsDialog>,
-    compress_dialog: Option<CompressDialog>,
+    /// Dialogs that take over the window, the one shown last.
+    modals: Vec<Modal>,
+    /// Comics' details being read, to be edited.
+    reading: Option<InfoReading>,
     series_check: Option<SeriesCheckDialog>,
     health: Option<HealthDialog>,
     bad_pages: Option<BadPagesDialog>,
-    page_editor: Option<PageEditor>,
     /// Tidy Up's window, from before it starts until it's closed.
     tidy: Option<TidyWindow>,
     /// Kept once made, so a check carries on while the library is shown.
@@ -93,9 +94,6 @@ pub struct PullboxApp {
     /// The pull list is shown in place of the comics.
     pull_list_open: bool,
     stats: Option<StatsDialog>,
-    story_arcs: Option<StoryArcsDialog>,
-    about: Option<AboutDialog>,
-    add_folder: Option<AddFolderDialog>,
     /// A comic to scroll into view in the list or grid next frame.
     scroll_to: Option<PathBuf>,
     /// A folder to expand the tree to and scroll into view next frame.
@@ -110,9 +108,8 @@ pub struct PullboxApp {
     toasts: Toasts,
     /// What the last scan or job couldn't process, offered from the status bar.
     errors: Option<ErrorsDialog>,
-    show_errors: bool,
-    /// The user tried to quit while a job was running and is being asked.
-    confirm_quit: bool,
+    /// Problems scans have reported, so automatic ones don't repeat them.
+    scan_problems: HashSet<(PathBuf, String)>,
     /// Quit as soon as the (cancelled) job has stopped.
     quit_when_idle: bool,
 }
@@ -128,6 +125,8 @@ struct ScanProgress {
     handle: ScanHandle,
     label: String,
     automatic: bool,
+    /// Not just a folder of it.
+    whole_library: bool,
     done: usize,
     total: usize,
 }
@@ -143,8 +142,16 @@ struct JobProgress {
 
 impl PullboxApp {
     pub fn new(db_path: PathBuf, ctx: &egui::Context) -> Result<Self> {
+        let (settings, problem) = Settings::load();
+        let mut app = Self::with_settings(db_path, settings, Thumbnails::default_dir(), ctx)?;
+        if let Some(problem) = problem {
+            app.notify(ToastKind::Warning, problem);
+        }
+        Ok(app)
+    }
+
+    fn with_settings(db_path: PathBuf, settings: Settings, thumbnail_dir: PathBuf, ctx: &egui::Context) -> Result<Self> {
         let db = Database::open(&db_path)?;
-        let settings = Settings::load();
         let mut app = Self {
             db_path,
             db,
@@ -158,7 +165,7 @@ impl PullboxApp {
             details: DetailsPane::default(),
             view_mode: settings.default_view,
             selection: Selection::default(),
-            thumbnails: Thumbnails::new(ctx),
+            thumbnails: Thumbnails::new(thumbnail_dir, ctx),
             filter: Filter {
                 scope: Scope::All,
                 include_subfolders: true,
@@ -169,24 +176,15 @@ impl PullboxApp {
             recent_since: 0,
             settings,
             settings_writer: crate::settings::Writer::new(ctx.clone()),
-            editor: None,
-            comicvine_dialog: None,
-            anilist_dialog: None,
-            metron_fill: None,
-            lookup_fills_editor: false,
-            settings_dialog: None,
-            compress_dialog: None,
+            modals: Vec::new(),
+            reading: None,
             series_check: None,
             health: None,
             bad_pages: None,
-            page_editor: None,
             tidy: None,
             pull_list: None,
             pull_list_open: false,
             stats: None,
-            story_arcs: None,
-            about: None,
-            add_folder: None,
             scroll_to: None,
             tree_reveal: None,
             compress_options: CompressOptions::default(),
@@ -196,8 +194,7 @@ impl PullboxApp {
             status: String::new(),
             toasts: Toasts::default(),
             errors: None,
-            show_errors: false,
-            confirm_quit: false,
+            scan_problems: HashSet::new(),
             quit_when_idle: false,
         };
         app.table.set_hidden_columns(&app.settings.hidden_columns);
@@ -210,21 +207,23 @@ impl PullboxApp {
     fn add_folder(&mut self) {
         if self.job_running() { return; }
         if let Some(folder) = rfd::FileDialog::new().set_title("Add Library Folder").pick_folder() {
-            self.add_folder = Some(AddFolderDialog::new(folder));
+            self.modals.push(Modal::AddFolder(AddFolderDialog::new(folder)));
         }
     }
 
     fn show_add_folder_dialog(&mut self, ctx: &egui::Context) {
-        let Some(dialog) = &mut self.add_folder else { return };
+        let Some(Modal::AddFolder(dialog)) = self.modals.last_mut() else { return };
         match dialog.show(ctx) {
             Some(AddFolderOutcome::Add(folder, kind)) => {
-                self.add_folder = None;
+                self.modals.pop();
                 self.report_error(self.db.add_root(&folder, kind));
                 let reloaded = self.reload();
                 self.report_error(reloaded);
                 self.start_scan(ctx);
             }
-            Some(AddFolderOutcome::Cancel) => self.add_folder = None,
+            Some(AddFolderOutcome::Cancel) => {
+                self.modals.pop();
+            }
             None => {}
         }
     }
@@ -258,7 +257,7 @@ impl PullboxApp {
 
     /// Replaces the list offered by the status bar's problems link.
     fn set_errors(&mut self, title: &str, errors: Vec<(PathBuf, String)>) {
-        self.show_errors = false;
+        self.modals.retain(|modal| !matches!(modal, Modal::Errors));
         self.errors = (!errors.is_empty()).then(|| ErrorsDialog::new(title.to_owned(), errors));
     }
 
@@ -307,7 +306,7 @@ impl PullboxApp {
 
     fn handle_comic_action(&mut self, action: ComicAction, ctx: &egui::Context) {
         match action {
-            ComicAction::EditInfo(paths) => self.open_editor(paths),
+            ComicAction::EditInfo(paths) => self.open_editor(ctx, paths),
             ComicAction::ConvertToCbz(paths) => self.convert_to_cbz(ctx, paths),
             ComicAction::CompressAvif(paths) => self.open_compress_dialog(paths),
             ComicAction::EditPages(path) => self.open_page_editor(ctx, &path, false),
@@ -343,7 +342,7 @@ impl PullboxApp {
             ui.menu_button("Help", |ui| {
                 if ui.add(icons::button("help-about", "", "About Pullbox")).clicked() {
                     ui.close();
-                    self.about = Some(AboutDialog::new(self.db_path.clone()));
+                    self.modals.push(Modal::About(AboutDialog::new(self.db_path.clone())));
                 }
             });
         });
@@ -363,7 +362,7 @@ impl PullboxApp {
         ui.separator();
         if ui.add(icons::button("configure", "", "Settings…")).clicked() {
             ui.close();
-            self.settings_dialog = Some(SettingsDialog::new(self.settings.clone(), None));
+            self.open_settings(None);
         }
         ui.separator();
         if ui.add(icons::button("application-exit", "", "Quit")).clicked() {
@@ -656,7 +655,7 @@ impl PullboxApp {
                     };
                     let text = if icon.is_some() { text } else { format!("⚠ {text}") };
                     if ui.link(text).on_hover_text("Show details").clicked() {
-                        self.show_errors = true;
+                        self.modals.push(Modal::Errors);
                     }
                     if let Some(icon) = icon {
                         ui.add(icon);
@@ -908,26 +907,16 @@ impl eframe::App for PullboxApp {
             }
         }
 
-        self.show_editor(&ctx);
-        // Before Settings, which it can open on top of itself.
+        self.poll_reading(&ctx);
         self.show_tidy(&ctx);
-        self.show_compress_dialog(&ctx);
-        self.show_lookup_dialogs(&ctx);
-        self.show_metron_fill(&ctx);
-        self.show_settings_dialog(&ctx);
-        self.show_errors_dialog(&ctx);
         self.show_series_check(&ctx);
         self.show_health(&ctx);
         self.show_bad_pages(&ctx);
-        self.show_page_editor(&ctx);
         if let Some(stats) = &mut self.stats && !stats.show(&ctx) {
             self.stats = None;
         }
-        if let Some(about) = &mut self.about && about.show(&ctx) {
-            self.about = None;
-        }
-        self.show_add_folder_dialog(&ctx);
-        self.show_story_arcs(&ctx);
+        // Last, as those above can open one.
+        self.show_modal(&ctx);
         self.handle_close_request(&ctx);
         self.toasts.show(&ctx, status_bar.response.rect.height());
     }
@@ -955,14 +944,20 @@ fn describe_scan(report: &ScanReport) -> String {
     if !report.unavailable.is_empty() {
         text += &format!(", {} folder(s) not found", report.unavailable.len());
     }
+    if !report.emptied.is_empty() {
+        text += &format!(", {} folder(s) empty", report.emptied.len());
+    }
     text
 }
 
-/// Unreadable comics, then missing library folders.
-fn scan_errors(report: ScanReport) -> Vec<(PathBuf, String)> {
+/// Unreadable comics, then missing and empty library folders.
+fn scan_errors(report: &ScanReport) -> Vec<(PathBuf, String)> {
     let missing = "Library folder not found or not readable. Its comics stay in the library until it's back.";
-    let mut errors = report.errors;
-    errors.extend(report.unavailable.into_iter().map(|root| (root, missing.to_owned())));
+    let mut errors = report.errors.clone();
+    errors.extend(report.unavailable.iter().map(|root| (root.clone(), missing.to_owned())));
+    let emptied = "No comics found here any more. If it's on a drive that isn't mounted, mount it and scan again. \
+                   Its comics stay in the library until then. If you've deleted them, remove the folder from the library.";
+    errors.extend(report.emptied.iter().map(|root| (root.clone(), emptied.to_owned())));
     errors
 }
 

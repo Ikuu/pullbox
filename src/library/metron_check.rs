@@ -15,7 +15,8 @@ use super::pull_list::comicvine_issue_id;
 use super::series_check::{Issues, Kind, MetronFacts, SeriesEnd, classify, format_issues, issue_number, normalize_series};
 use super::{ComicRecord, Database};
 use crate::comicinfo::ComicInfo;
-use crate::util::now_secs;
+use crate::providers::http::stops_lookups;
+use crate::util::{now_secs, run_worker};
 use crate::{archive, metron};
 
 /// Trades Metron didn't have, and series that hadn't ended, are looked up
@@ -38,7 +39,7 @@ pub enum Found {
 
 /// Finds the Metron issue a comic is from its tags: Metron's own ID, or its
 /// ComicVine ID, which Metron records too.
-pub fn find_issue(client: &mut metron::Client, info: &ComicInfo) -> Result<Found> {
+pub fn find_issue(client: &metron::Client, info: &ComicInfo) -> Result<Found> {
     if let Some(id) = info.get("Notes").and_then(metron::issue_id_in_notes) {
         return Ok(Found::Issue { id, series: None });
     }
@@ -47,12 +48,6 @@ pub fn find_issue(client: &mut metron::Client, info: &ComicInfo) -> Result<Found
         Some(found) => Found::Issue { id: found.id, series: Some(found.series.id) },
         None => Found::NotOnMetron,
     })
-}
-
-/// Whether an error means Metron can't be used for now, rather than that
-/// one comic couldn't be looked up.
-pub fn stops_lookups(error: &str) -> bool {
-    ["rate limit", "username and password", "could not reach"].iter().any(|s| error.contains(s))
 }
 
 /// What a lookup will do.
@@ -184,7 +179,7 @@ pub fn spawn(db_path: PathBuf, login: (String, String), plan: Plan, notify: impl
             notify();
         };
         let mut untagged = 0;
-        let error = run(&db_path, &login, &plan, &stopped, &mut untagged, &send).err();
+        let error = run_worker(|| run(&db_path, &login, &plan, &stopped, &mut untagged, &send)).err();
         send(LookupEvent::Finished { error: error.map(|e| format!("{e:#}")), untagged });
     });
     LookupHandle { events, stop }
@@ -199,7 +194,7 @@ fn run(
     send: &dyn Fn(LookupEvent),
 ) -> Result<()> {
     let db = Database::open(db_path)?;
-    let mut client = metron::Client::new(user, password);
+    let client = metron::Client::new(user, password);
     let total = plan.len();
     let name = |path: &Path| path.file_name().unwrap_or_default().to_string_lossy().into_owned();
 
@@ -208,14 +203,14 @@ fn run(
             return Ok(());
         }
         send(LookupEvent::Progress { done: i, total, current: name(path) });
-        match trade_contents(&mut client, path, series) {
+        match trade_contents(&client, path, series) {
             Ok(Some(issues)) => {
                 let checked = now_secs();
                 db.set_metron_collects(path, &issues, checked)?;
                 send(LookupEvent::Collects { path: path.clone(), issues, checked });
             }
             Ok(None) => *untagged += 1,
-            Err(e) if stops_lookups(&format!("{e:#}")) => return Err(e),
+            Err(e) if stops_lookups(&e) => return Err(e),
             // An unreadable file or odd record: the rest carry on.
             Err(e) => eprintln!("Couldn't look up {} on Metron: {e:#}", path.display()),
         }
@@ -226,12 +221,12 @@ fn run(
             return Ok(());
         }
         send(LookupEvent::Progress { done: plan.trades.len() + i, total, current: series.name.clone() });
-        match series_end(&mut client, series) {
+        match series_end(&client, series) {
             Ok(end) => {
                 db.set_metron_series_end(&series.key, &end)?;
                 send(LookupEvent::SeriesEnd { key: series.key.clone(), end });
             }
-            Err(e) if stops_lookups(&format!("{e:#}")) => return Err(e),
+            Err(e) if stops_lookups(&e) => return Err(e),
             Err(e) => eprintln!("Couldn't look up {} on Metron: {e:#}", series.name),
         }
     }
@@ -242,7 +237,7 @@ fn run(
 /// The issues of `series` a trade collects, as Metron lists its reprints:
 /// empty if Metron hasn't got it (or doesn't say), `None` if it can't be
 /// matched.
-fn trade_contents(client: &mut metron::Client, path: &Path, series: &str) -> Result<Option<String>> {
+fn trade_contents(client: &metron::Client, path: &Path, series: &str) -> Result<Option<String>> {
     let info = archive::read_comic_info(path)?;
     let id = match find_issue(client, &info)? {
         Found::Issue { id, .. } => id,
@@ -255,7 +250,7 @@ fn trade_contents(client: &mut metron::Client, path: &Path, series: &str) -> Res
 
 /// What Metron says about a series: its status and, if it's ended, its
 /// last issue number.
-fn series_end(client: &mut metron::Client, lookup: &SeriesLookup) -> Result<SeriesEnd> {
+fn series_end(client: &metron::Client, lookup: &SeriesLookup) -> Result<SeriesEnd> {
     let checked = now_secs();
     let Some(id) = metron_series(client, lookup)? else {
         return Ok(SeriesEnd { metron_series: 0, checked, ..SeriesEnd::default() });
@@ -275,7 +270,7 @@ fn series_end(client: &mut metron::Client, lookup: &SeriesLookup) -> Result<Seri
 /// Which Metron series a library series is: the pull list's, or that of a
 /// tagged comic in it, or else the one with its name that began in the
 /// year its Volume tag gives.
-fn metron_series(client: &mut metron::Client, lookup: &SeriesLookup) -> Result<Option<u64>> {
+fn metron_series(client: &metron::Client, lookup: &SeriesLookup) -> Result<Option<u64>> {
     if let Some(id) = lookup.metron_series.filter(|&id| id != 0) {
         return Ok(Some(id));
     }

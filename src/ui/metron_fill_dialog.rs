@@ -18,7 +18,9 @@ use crate::archive;
 use crate::comicinfo::{ComicInfo, fields};
 use crate::library::metron_check::{self, Found};
 use crate::metron;
+use crate::providers::http::stops_lookups;
 use crate::theme;
+use crate::util::run_worker;
 
 /// Seconds Metron takes per comic: about three requests, 20 allowed a minute.
 const SECS_PER_COMIC: usize = 9;
@@ -121,7 +123,7 @@ impl MetronFillDialog {
                 let _ = tx.send(event);
                 ctx.request_repaint();
             };
-            let mut client = metron::Client::new(&user, &password);
+            let client = metron::Client::new(&user, &password);
             // Many comics are often in the same series.
             let mut series = HashMap::new();
             for (index, path) in paths.iter().enumerate() {
@@ -129,9 +131,9 @@ impl MetronFillDialog {
                     return;
                 }
                 send(Event::Current(index));
-                match look_up(&mut client, &mut series, path) {
+                match run_worker(|| look_up(&client, &mut series, path)) {
                     Ok(changes) => send(Event::Looked { index, result: Ok(changes) }),
-                    Err(e) if metron_check::stops_lookups(&format!("{e:#}")) => {
+                    Err(e) if stops_lookups(&e) => {
                         send(Event::Stopped(format!("{e:#}")));
                         return;
                     }
@@ -341,7 +343,7 @@ fn capitalise(text: &str) -> String {
 
 /// What Metron would change in a comic. `series` keeps the series already
 /// fetched, for their issue counts.
-fn look_up(client: &mut metron::Client, series: &mut HashMap<u64, metron::Series>, path: &Path) -> Result<Vec<Change>> {
+fn look_up(client: &metron::Client, series: &mut HashMap<u64, metron::Series>, path: &Path) -> Result<Vec<Change>> {
     let info = archive::read_comic_info(path)?;
     let id = match metron_check::find_issue(client, &info)? {
         Found::Issue { id, .. } => id,

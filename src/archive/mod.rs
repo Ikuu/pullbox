@@ -52,8 +52,8 @@ impl Format {
 /// File extensions treated as comic archives when scanning.
 pub const COMIC_EXTENSIONS: [&str; 4] = ["cbz", "cbr", "zip", "rar"];
 
-const IMAGE_EXTENSIONS: [&str; 9] = [
-    "jpg", "jpeg", "png", "gif", "webp", "avif", "bmp", "jxl", "tif",
+const IMAGE_EXTENSIONS: [&str; 10] = [
+    "jpg", "jpeg", "png", "gif", "webp", "avif", "bmp", "jxl", "tif", "tiff",
 ];
 
 pub fn is_comic_file(path: &Path) -> bool {
@@ -154,7 +154,7 @@ pub struct Summary {
 pub fn read_summary(path: &Path) -> Result<Summary> {
     let (format, pages, xml) = read_raw(path)?;
     // A malformed ComicInfo.xml shouldn't stop the comic from being listed.
-    let comic_info = xml.and_then(|xml| ComicInfo::parse(&xml).ok());
+    let comic_info = xml.and_then(|xml| ComicInfo::parse(&comicinfo::decode_lossy(&xml)).ok());
     Ok(Summary {
         format,
         page_count: pages.total,
@@ -168,7 +168,7 @@ pub fn read_summary(path: &Path) -> Result<Summary> {
 pub fn read_comic_info(path: &Path) -> Result<ComicInfo> {
     let (_, _, xml) = read_raw(path)?;
     Ok(match xml {
-        Some(xml) => ComicInfo::parse(&xml)?,
+        Some(xml) => ComicInfo::parse(&comicinfo::decode(&xml)?)?,
         None => ComicInfo::default(),
     })
 }
@@ -197,6 +197,7 @@ pub fn extract_all(path: &Path, dest: &Path) -> Result<()> {
     }
 }
 
+pub(crate) use cbz::entry_names;
 pub use cbz::{Reader as CbzReader, pack_directory};
 
 /// The names of a CBZ's pages, in reading order.
@@ -208,11 +209,40 @@ pub fn page_names(path: &Path) -> Result<Vec<String>> {
 }
 
 /// Format, image counts and raw ComicInfo.xml.
-fn read_raw(path: &Path) -> Result<(Format, Pages, Option<String>)> {
+fn read_raw(path: &Path) -> Result<(Format, Pages, Option<Vec<u8>>)> {
     let format = Format::detect(path)?;
     let (pages, xml) = match format {
         Format::Cbz => cbz::read_summary(path)?,
         Format::Cbr => cbr::read_summary(path)?,
     };
     Ok((format, pages, xml))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn every_page_compression_handles_counts_as_a_page() {
+        for extension in RECOMPRESSIBLE_EXTENSIONS {
+            assert!(IMAGE_EXTENSIONS.contains(&extension), "{extension}");
+        }
+    }
+
+    #[test]
+    fn lists_a_comic_whose_metadata_is_not_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.cbz");
+        let mut zip = zip::ZipWriter::new(File::create(&path).unwrap());
+        for (name, contents) in [("1.jpg", &b"page"[..]), ("ComicInfo.xml", b"<ComicInfo><Series>Ast\xe9rix</Series></ComicInfo>")] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(contents).unwrap();
+        }
+        zip.finish().unwrap();
+        let summary = read_summary(&path).unwrap();
+        assert_eq!(summary.page_count, 1);
+        assert!(summary.comic_info.unwrap().get("Series").unwrap().starts_with("Ast"));
+        assert!(read_comic_info(&path).is_err(), "saving it would lose the é");
+    }
 }

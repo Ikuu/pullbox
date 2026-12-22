@@ -8,6 +8,7 @@ use egui::{RichText, Sense, vec2};
 use super::widgets::{loading, search_field};
 use crate::library::pull_list::SeriesKey;
 use crate::mangaupdates::{self, Series};
+use crate::util::run_worker;
 
 const COVER: egui::Vec2 = vec2(48.0, 72.0);
 
@@ -45,7 +46,7 @@ impl MangaPicker {
         let (tx, rx) = channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let found = mangaupdates::Client::new().search(&query).map_err(|e| format!("{e:#}"));
+            let found = run_worker(|| mangaupdates::Client::new().search(&query)).map_err(|e| format!("{e:#}"));
             let _ = tx.send(found);
             ctx.request_repaint();
         });

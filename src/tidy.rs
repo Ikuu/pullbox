@@ -8,7 +8,7 @@
 //! Comics that turn up in the library are put on the To Tidy list until
 //! they've been through every step. Ones a step fails for stay on it.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use crate::jobs::JobReport;
@@ -159,9 +159,10 @@ impl TidyRun {
     /// Follows comics the current step's job wrote to a new path, drops ones
     /// it failed for, and notes what it did.
     pub fn job_finished(&mut self, report: &JobReport) {
-        for (from, to) in &report.moved {
-            if let Some(comic) = self.comics.iter_mut().find(|c| *c == from) {
-                *comic = to.clone();
+        let moved: HashMap<&PathBuf, &PathBuf> = report.moved.iter().map(|(from, to)| (from, to)).collect();
+        for comic in &mut self.comics {
+            if let Some(to) = moved.get(comic) {
+                *comic = (*to).clone();
             }
         }
         let failed: HashSet<&PathBuf> = report.errors.iter().map(|(path, _)| path).collect();

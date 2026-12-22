@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use egui::{Color32, RichText, Stroke, StrokeKind, Ui};
 
-use super::comicvine_dialog::FieldValues;
+use super::lookup_dialog::FieldValues;
 use super::widgets;
 use crate::icons;
 use crate::library::ComicRecord;

@@ -1,4 +1,5 @@
 use super::*;
+use crate::comicinfo::ComicInfo;
 
 impl PullboxApp {
     // ----- tidy up -----
@@ -8,7 +9,7 @@ impl PullboxApp {
         if self.job_running() || paths.is_empty() {
             return;
         }
-        let picked: Vec<&ComicRecord> = paths.iter().filter_map(|p| self.comics.iter().find(|c| c.path == *p)).collect();
+        let picked = self.comics_at(&paths);
         let needs = Needs {
             to_convert: picked.iter().filter(|c| c.needs_cbz_conversion()).count(),
             comics: picked.iter().filter(|c| self.kind_of(&c.path) == LibraryKind::Comic).count(),
@@ -35,7 +36,11 @@ impl PullboxApp {
             current: &job.current,
             cancelling: job.handle.is_cancelling(),
         });
-        let action = window.show(ctx, &self.settings.tidy, job);
+        let reading = self.reading.as_ref().filter(|r| r.purpose == ReadFor::TidyUp).map(|reading| {
+            let (done, total) = reading.progress();
+            TidyJobStatus { title: "Reading details", done, total, current: "", cancelling: false }
+        });
+        let action = window.show(ctx, &self.settings.tidy, job.or(reading));
         // Saved straight away: ignoring a publisher isn't undone by stopping.
         if let TidyView::ComicVine(dialog) = &mut window.view
             && let Some(ignored) = dialog.take_ignored_publishers()
@@ -55,7 +60,7 @@ impl PullboxApp {
                 self.advance_tidy(ctx);
             }
             // Opened on top; the steps shown change once it's saved.
-            TidyAction::Settings => self.settings_dialog = Some(SettingsDialog::new(self.settings.clone(), None)),
+            TidyAction::Settings => self.open_settings(None),
             TidyAction::Close => self.tidy = None,
             TidyAction::Stop => match &self.job {
                 // Stops once the job has.
@@ -140,8 +145,7 @@ impl PullboxApp {
     /// why it's skipped if there's nothing for it to do.
     pub(super) fn start_tidy_step(&mut self, ctx: &egui::Context, step: Step) -> Result<TidyView, String> {
         let Some(run) = self.tidy.as_ref().and_then(|t| t.run.as_ref()) else { return Err("stopped".into()) };
-        let comics: Vec<ComicRecord> =
-            run.comics().iter().filter_map(|path| self.comics.iter().find(|c| c.path == *path)).cloned().collect();
+        let comics: Vec<ComicRecord> = self.comics_at(run.comics()).into_iter().cloned().collect();
         // Only CBZs can be written.
         let writable = |kind: LibraryKind| -> Vec<&ComicRecord> {
             comics.iter().filter(|c| c.format == Format::Cbz && self.kind_of(&c.path) == kind).collect()
@@ -191,27 +195,12 @@ impl PullboxApp {
                 TidyView::Metron(Box::new(MetronFillDialog::new(targets, login, ctx).in_tidy_up()))
             }
             Step::Details => {
-                let targets: Vec<&ComicRecord> = comics.iter().filter(|c| c.format == Format::Cbz).collect();
+                let targets: Vec<PathBuf> = comics.iter().filter(|c| c.format == Format::Cbz).map(|c| c.path.clone()).collect();
                 if targets.is_empty() {
                     return Err("no CBZ comics, which details can be written to".into());
                 }
-                let mut items = Vec::new();
-                for comic in targets {
-                    // A comic that can't be read is left out; writing to it would fail too.
-                    let Ok(info) = archive::read_comic_info(&comic.path) else { continue };
-                    let kind = self.kind_of(&comic.path);
-                    let untagged_manga = kind == LibraryKind::Manga && info.get("Manga").is_none();
-                    let mut editor = InfoEditor::new(vec![comic.path.clone()], &[info], None, kind.lookup_source());
-                    if untagged_manga {
-                        // As Edit Info does: offered as a change, so it can be undone.
-                        editor.fill(&[("Manga", MANGA_DEFAULT.to_owned())]);
-                    }
-                    items.push(DetailsItem { path: comic.path.clone(), editor });
-                }
-                if items.is_empty() {
-                    return Err("their details couldn't be read".into());
-                }
-                TidyView::Details(Box::new(DetailsReview::new(items)))
+                self.read_details(ctx, ReadFor::TidyUp, targets);
+                TidyView::Working
             }
             Step::BadPages => {
                 let targets: Vec<(PathBuf, Format)> = comics.iter().map(|c| (c.path.clone(), c.format)).collect();
@@ -236,6 +225,29 @@ impl PullboxApp {
         Ok(view)
     }
 
+    /// Shows the details step once the comics' details have been read, or
+    /// carries on if none could be.
+    pub(super) fn review_details(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>, infos: Vec<Result<ComicInfo>>) {
+        let mut items = Vec::new();
+        for (path, info) in paths.into_iter().zip(infos) {
+            // A comic that can't be read is left out; writing to it would fail too.
+            let Ok(info) = info else { continue };
+            let kind = self.kind_of(&path);
+            let untagged_manga = kind == LibraryKind::Manga && info.get("Manga").is_none();
+            let mut editor = InfoEditor::new(vec![path.clone()], &[info], None, kind.lookup_source());
+            if untagged_manga {
+                // As Edit Info does: offered as a change, so it can be undone.
+                editor.fill(&[("Manga", MANGA_DEFAULT.to_owned())]);
+            }
+            items.push(DetailsItem { path, editor });
+        }
+        if items.is_empty() {
+            self.tidy_step_skipped("their details couldn't be read");
+            return self.advance_tidy(ctx);
+        }
+        self.set_tidy_view(TidyView::Details(Box::new(DetailsReview::new(items))));
+    }
+
     /// Takes the comics Tidy Up got through every step with off To Tidy,
     /// and shows what was done.
     pub(super) fn finish_tidy(&mut self) {
@@ -254,6 +266,7 @@ impl PullboxApp {
     /// Stops Tidy Up part way, e.g. when a step's Stop Tidying is clicked,
     /// and shows what was done. That's kept; the comics stay on To Tidy.
     pub(super) fn stop_tidy(&mut self) {
+        self.reading = None;
         let Some(run) = self.tidy.as_mut().and_then(|t| t.run.as_mut()) else { return };
         run.stop();
         let errors = run.outcome().1.to_vec();

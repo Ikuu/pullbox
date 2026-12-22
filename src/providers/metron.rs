@@ -6,19 +6,18 @@
 //!
 //! Metron needs a (free) account, and allows 20 requests a minute.
 
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
+use super::http::{Http, Service, ServiceError};
+
 const BASE_URL: &str = "https://metron.cloud/api";
-const USER_AGENT: &str = concat!("pullbox/", env!("CARGO_PKG_VERSION"));
 /// Metron allows 20 requests a minute.
-const MIN_REQUEST_INTERVAL: Duration = Duration::from_millis(3100);
-/// The longest wait Metron can ask for that's worth sitting out.
-const MAX_RETRY_WAIT: Duration = Duration::from_secs(90);
+static SERVICE: Service =
+    Service::new("Metron", Duration::from_millis(3100), &[429], Duration::from_secs(90), Duration::from_secs(30));
 /// Pages of issues to read for one series; 100 issues each.
 const MAX_PAGES: usize = 3;
 
@@ -251,39 +250,29 @@ pub fn issue_id_in_notes(notes: &str) -> Option<u64> {
 }
 
 pub struct Client {
-    agent: ureq::Agent,
+    http: Http,
     authorization: String,
-    last_request: Option<Instant>,
 }
 
 impl Client {
     pub fn new(username: &str, password: &str) -> Self {
-        let config = ureq::Agent::config_builder()
-            .user_agent(USER_AGENT)
-            .timeout_global(Some(Duration::from_secs(30)))
-            .http_status_as_error(false)
-            .build();
-        Self {
-            agent: ureq::Agent::new_with_config(config),
-            authorization: format!("Basic {}", base64(format!("{username}:{password}").as_bytes())),
-            last_request: None,
-        }
+        Self { http: Http::new(&SERVICE), authorization: format!("Basic {}", base64(format!("{username}:{password}").as_bytes())) }
     }
 
     /// The Metron series matched to a ComicVine series, if Metron has it.
-    pub fn series_for_comicvine(&mut self, comicvine_id: u64) -> Result<Option<u64>> {
+    pub fn series_for_comicvine(&self, comicvine_id: u64) -> Result<Option<u64>> {
         let page: Page<SeriesId> = self.get(&format!("{BASE_URL}/series/?cv_id={comicvine_id}"))?;
         Ok(page.results.first().map(|s| s.id))
     }
 
-    pub fn series(&mut self, id: u64) -> Result<Series> {
+    pub fn series(&self, id: u64) -> Result<Series> {
         self.get(&format!("{BASE_URL}/series/{id}/"))
     }
 
     /// The Metron series with this name that began in `year`, if exactly
     /// one does. Collected editions ("Saga TPB") have names of their own,
     /// so they don't get in the way.
-    pub fn find_series(&mut self, name: &str, year: i32, normalize: impl Fn(&str) -> String) -> Result<Option<u64>> {
+    pub fn find_series(&self, name: &str, year: i32, normalize: impl Fn(&str) -> String) -> Result<Option<u64>> {
         #[derive(Deserialize)]
         struct Found {
             id: u64,
@@ -301,18 +290,18 @@ impl Client {
     }
 
     /// The Metron issue matched to a ComicVine issue, if Metron has it.
-    pub fn issue_for_comicvine(&mut self, comicvine_id: u64) -> Result<Option<FoundIssue>> {
+    pub fn issue_for_comicvine(&self, comicvine_id: u64) -> Result<Option<FoundIssue>> {
         let page: Page<FoundIssue> = self.get(&format!("{BASE_URL}/issue/?cv_id={comicvine_id}"))?;
         Ok(page.results.into_iter().next())
     }
 
-    pub fn issue(&mut self, id: u64) -> Result<IssueDetail> {
+    pub fn issue(&self, id: u64) -> Result<IssueDetail> {
         self.get(&format!("{BASE_URL}/issue/{id}/"))
     }
 
     /// A series' issues with a cover date of `since` (`YYYY-MM-DD`) or later,
     /// including any announced but not out yet.
-    pub fn issues_since(&mut self, series_id: u64, since: &str) -> Result<Vec<Issue>> {
+    pub fn issues_since(&self, series_id: u64, since: &str) -> Result<Vec<Issue>> {
         let mut url = Some(format!("{BASE_URL}/issue/?series_id={series_id}&cover_date_range_after={since}"));
         let mut issues = Vec::new();
         for _ in 0..MAX_PAGES {
@@ -324,44 +313,14 @@ impl Client {
         Ok(issues)
     }
 
-    fn get<T: DeserializeOwned>(&mut self, url: &str) -> Result<T> {
-        for attempt in 0..2 {
-            self.throttle();
-            let mut response = self
-                .agent
-                .get(url)
-                .header("Authorization", &self.authorization)
-                .call()
-                .context("could not reach Metron")?;
-            match response.status().as_u16() {
-                200 => return response.body_mut().read_json().context("unexpected response from Metron"),
-                401 | 403 => bail!("Metron didn't accept the username and password"),
-                429 => {
-                    let wait = response
-                        .headers()
-                        .get("Retry-After")
-                        .and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok())
-                        .map(Duration::from_secs);
-                    match wait {
-                        Some(wait) if attempt == 0 && wait <= MAX_RETRY_WAIT => thread::sleep(wait),
-                        _ => bail!("Metron's rate limit was reached; try again later"),
-                    }
-                }
-                404 => bail!("Metron has no such record"),
-                status => bail!("Metron returned HTTP {status}"),
-            }
+    fn get<T: DeserializeOwned>(&self, url: &str) -> Result<T> {
+        let mut response = self.http.send(|agent| agent.get(url).header("Authorization", &self.authorization).call())?;
+        match response.status().as_u16() {
+            200 => response.body_mut().read_json().context("unexpected response from Metron"),
+            401 | 403 => Err(ServiceError::Login("Metron didn't accept the username and password".to_owned()).into()),
+            404 => bail!("Metron has no such record"),
+            status => bail!("Metron returned HTTP {status}"),
         }
-        bail!("Metron's rate limit was reached; try again later")
-    }
-
-    /// Sleeps so requests are at least `MIN_REQUEST_INTERVAL` apart.
-    fn throttle(&mut self) {
-        if let Some(last) = self.last_request
-            && last.elapsed() < MIN_REQUEST_INTERVAL
-        {
-            thread::sleep(MIN_REQUEST_INTERVAL - last.elapsed());
-        }
-        self.last_request = Some(Instant::now());
     }
 }
 

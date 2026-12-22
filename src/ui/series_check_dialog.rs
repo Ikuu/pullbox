@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use egui::RichText;
 
@@ -15,7 +15,7 @@ use crate::library::ComicRecord;
 use crate::library::metron_check::{self, LookupEvent, LookupHandle};
 use crate::library::series_check::{self, Contents, MetronFacts, Report, SeriesReport, format_issues, parse_issue_list};
 use crate::theme;
-use crate::util::now_secs;
+use crate::util::{now_secs, run_worker};
 
 /// What's needed to look comics up on Metron.
 pub struct MetronAccess {
@@ -87,7 +87,7 @@ impl SeriesCheckDialog {
             for (i, path) in trades.iter().enumerate() {
                 send(Event::Progress { step: "Reading collected editions", done: i, total: trades.len() });
                 // An unreadable trade just stays "contents unknown".
-                if let Ok(info) = archive::read_comic_info(path)
+                if let Ok(info) = run_worker(|| archive::read_comic_info(path))
                     && let Some(summary) = info.get("Summary")
                 {
                     summaries.insert(path.clone(), summary.to_owned());
@@ -188,7 +188,17 @@ impl SeriesCheckDialog {
         self.poll_metron();
         let Some(events) = &self.loading else { return };
         let mut summaries = None;
-        while let Ok(event) = events.try_recv() {
+        loop {
+            let event = match events.try_recv() {
+                Ok(event) => event,
+                Err(TryRecvError::Empty) => break,
+                // It stopped unexpectedly: what was found is still shown.
+                Err(TryRecvError::Disconnected) => {
+                    self.loading = None;
+                    self.progress = None;
+                    break;
+                }
+            };
             match event {
                 Event::Progress { step, done, total } => self.progress = Some((step, done, total)),
                 Event::Summaries(loaded) => summaries = Some(loaded),

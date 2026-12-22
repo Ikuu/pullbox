@@ -18,7 +18,7 @@ mod selection;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 
 use egui::{RichText, Sense, Vec2, vec2};
@@ -30,7 +30,7 @@ use crate::archive::{self, Format};
 use crate::bad_pages::{self, BadPage, NewBadPage, PageFingerprint};
 use crate::library::{ComicRecord, Database, FileStamp, file_stamp};
 use crate::theme;
-use crate::util::natural_cmp;
+use crate::util::{natural_cmp, run_worker};
 
 /// Most comics fingerprinted at once. Decoding pages is the slow part, but
 /// the library is often on a network share, where many reads just queue up.
@@ -200,7 +200,7 @@ impl BadPagesDialog {
                     if halt.load(Ordering::Relaxed) {
                         return;
                     }
-                    let result = match scan(path, db.as_ref(), &halt) {
+                    let result = match run_worker(|| scan(path, db.as_ref(), &halt)) {
                         Ok(Some(scanned)) => Ok(scanned),
                         Ok(None) => return,
                         Err(e) => Err(format!("{e:#}")),
@@ -259,9 +259,12 @@ impl BadPagesDialog {
     fn poll(&mut self) {
         let Some(run) = &self.run else { return };
         let mut arrived = Vec::new();
-        while let Ok(result) = run.results.try_recv() {
-            arrived.push(result);
-        }
+        let ended = loop {
+            match run.results.try_recv() {
+                Ok(result) => arrived.push(result),
+                Err(e) => break e == TryRecvError::Disconnected,
+            }
+        };
         for (i, result) in arrived {
             self.checked += 1;
             match result {
@@ -275,8 +278,9 @@ impl BadPagesDialog {
                 Err(e) => self.errors.push((self.comics[i].clone(), e)),
             }
         }
-        if self.checked == self.comics.len() {
+        if ended || self.checked == self.comics.len() {
             self.run = None;
+            self.stopped = self.checked < self.comics.len();
             self.errors.sort_by(|a, b| natural_cmp(&a.0.to_string_lossy(), &b.0.to_string_lossy()));
         }
     }

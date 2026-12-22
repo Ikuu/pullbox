@@ -13,7 +13,7 @@ use tempfile::NamedTempFile;
 use walkdir::WalkDir;
 
 use crate::archive;
-use crate::util::tool;
+use crate::util::{lower_ext, tool};
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -31,20 +31,32 @@ impl Default for CompressOptions {
 
 /// Fails with installation instructions if `avifenc` isn't available.
 pub fn check_avifenc() -> Result<()> {
-    tool("avifenc")
+    let status = tool("avifenc")
         .arg("--version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
         .context("avifenc not found — install libavif (Arch: pacman -S libavif, Debian/Ubuntu: apt install libavif-bin)")?;
+    anyhow::ensure!(status.success(), "avifenc is installed but doesn't run ({status}); try reinstalling libavif");
     Ok(())
+}
+
+/// What became of one image.
+#[derive(Debug, PartialEq)]
+enum Encoded {
+    Replaced,
+    /// The original is as small, or its AVIF would clash with another page.
+    Kept,
+    /// It couldn't be encoded, and why. The original is kept.
+    Failed(String),
 }
 
 /// Re-encodes every image under `dir` to AVIF in place, in parallel.
 ///
 /// Each `avifenc` runs single-threaded since images are encoded concurrently.
 /// An image is only replaced when the AVIF version is smaller; failed or
-/// larger encodes keep the original. Returns the number of images replaced.
+/// larger encodes keep the original. Returns the number of images replaced,
+/// or an error if there were failures and nothing was.
 pub fn encode_directory(dir: &Path, options: CompressOptions) -> Result<usize> {
     let images: Vec<PathBuf> = WalkDir::new(dir)
         .into_iter()
@@ -66,40 +78,75 @@ pub fn encode_directory(dir: &Path, options: CompressOptions) -> Result<usize> {
         let workers = rayon::current_num_threads().clamp(1, 4);
         rayon::ThreadPoolBuilder::new().num_threads(workers).build()
     }).as_ref().map_err(|e| anyhow::anyhow!("starting AVIF workers: {e}"))?;
-    let replaced: Vec<bool> = pool.install(|| images
+    let results: Vec<Encoded> = pool.install(|| images
         .par_iter()
         .filter(|src| counts[&src.with_extension("avif")] == 1)
         .map(|src| encode_replacing(src, options))
         .collect::<Result<_>>())?;
 
-    Ok(replaced.iter().filter(|&&r| r).count())
+    let replaced = results.iter().filter(|r| **r == Encoded::Replaced).count();
+    let failures: Vec<&String> = results.iter().filter_map(|r| if let Encoded::Failed(e) = r { Some(e) } else { None }).collect();
+    if let Some(first) = failures.first() {
+        // One bad page shouldn't keep the rest from being compressed. The
+        // comic still counts as uncompressed, as that page is.
+        anyhow::ensure!(replaced > 0, "{} of {} pages couldn't be compressed: {first}", failures.len(), results.len());
+        eprintln!("{} of {} pages couldn't be compressed: {}", failures.len(), results.len(), first);
+    }
+    Ok(replaced)
 }
 
-/// Encodes `src` to a sibling `.avif`. Returns whether `src` was replaced.
-fn encode_replacing(src: &Path, options: CompressOptions) -> Result<bool> {
+/// Encodes `src` to a sibling `.avif`, replacing it if that's smaller.
+fn encode_replacing(src: &Path, options: CompressOptions) -> Result<Encoded> {
     let dst = src.with_extension("avif");
     // e.g. both `001.jpg` and `001.png` exist; don't overwrite the other page.
     if dst.exists() {
-        return Ok(false);
+        return Ok(Encoded::Kept);
     }
+    let name = src.file_name().unwrap_or_default().to_string_lossy();
 
     // Grey pages, such as most manga, as a single grey plane rather than
     // three identical colour ones: about half the size when lossless. Lossy
     // encodes gain almost nothing from it, so they skip the extra decode.
     let grey = if options.lossless { grey_copy(src) } else { None };
-    let input = grey.as_ref().map_or(src, NamedTempFile::path);
+    // avifenc only reads JPEG and PNG.
+    let png = if grey.is_none() && !["jpg", "jpeg", "png"].contains(&lower_ext(src).as_str()) {
+        match png_copy(src) {
+            Ok(copy) => Some(copy),
+            Err(e) => return Ok(Encoded::Failed(format!("{name}: {e:#}"))),
+        }
+    } else {
+        None
+    };
+    let input = grey.as_ref().or(png.as_ref()).map_or(src, NamedTempFile::path);
 
     let encoded = tempfile::Builder::new().suffix(".avif").tempfile_in(src.parent().context("missing directory")?)?;
-    if !run_avifenc(input, encoded.path(), options, grey.is_some()) {
-        return Ok(false);
+    if let Err(e) = run_avifenc(input, encoded.path(), options, grey.is_some()) {
+        return Ok(Encoded::Failed(format!("{name}: {e:#}")));
     }
     let dst_size = encoded.as_file().metadata()?.len();
-    if dst_size == 0 || dst_size >= fs::metadata(src)?.len() {
-        return Ok(false);
+    if dst_size == 0 {
+        return Ok(Encoded::Failed(format!("{name}: avifenc wrote an empty file")));
+    }
+    if dst_size >= fs::metadata(src)?.len() {
+        return Ok(Encoded::Kept);
     }
     encoded.persist_noclobber(&dst)?;
     fs::remove_file(src)?;
-    Ok(true)
+    Ok(Encoded::Replaced)
+}
+
+/// A PNG copy of a page in a format avifenc can't read, beside it.
+fn png_copy(src: &Path) -> Result<NamedTempFile> {
+    let image = ImageReader::open(src)?.with_guessed_format()?.decode()?;
+    let file = temp_png(src)?;
+    image.write_to(&mut BufWriter::new(file.as_file()), ImageFormat::Png)?;
+    Ok(file)
+}
+
+/// A temporary file for a PNG, beside `src`: the comic being compressed is
+/// unpacked where there's room for it, which may not be so of `/tmp`.
+fn temp_png(src: &Path) -> std::io::Result<NamedTempFile> {
+    tempfile::Builder::new().prefix(".pullbox-").suffix(".png").tempfile_in(src.parent().unwrap_or(Path::new(".")))
 }
 
 /// A one-channel PNG copy of `src` if every pixel in it is an opaque grey,
@@ -119,14 +166,14 @@ fn grey_copy(src: &Path) -> Option<NamedTempFile> {
         _ => return None,
     };
     let grey = GrayImage::from_raw(width, height, luma)?;
-    let file = tempfile::Builder::new().prefix("pullbox-grey-").suffix(".png").tempfile().ok()?;
+    let file = temp_png(src).ok()?;
     grey.write_to(&mut BufWriter::new(file.as_file()), ImageFormat::Png).ok()?;
     Some(file)
 }
 
 /// `grey` asks for a single grey plane (YUV400). Newer avifenc picks that
 /// for grey PNGs by itself, but older ones, as in the AppImage, may not.
-fn run_avifenc(src: &Path, dst: &Path, options: CompressOptions, grey: bool) -> bool {
+fn run_avifenc(src: &Path, dst: &Path, options: CompressOptions, grey: bool) -> Result<()> {
     let mut cmd = tool("avifenc");
     cmd.args(["-j", "1"]);
     if grey {
@@ -137,8 +184,16 @@ fn run_avifenc(src: &Path, dst: &Path, options: CompressOptions, grey: bool) -> 
     } else {
         cmd.args(["-q", &options.quality.to_string()]);
     }
-    cmd.arg(src).arg(dst).stdout(Stdio::null()).stderr(Stdio::null());
-    cmd.status().is_ok_and(|s| s.success())
+    let output = cmd.arg(src).arg(dst).stdin(Stdio::null()).output().context("couldn't run avifenc")?;
+    if output.status.success() {
+        return Ok(());
+    }
+    // It says what's wrong first, then that it couldn't go on.
+    let messages = String::from_utf8_lossy(&output.stderr);
+    match messages.lines().map(str::trim).find(|line| !line.is_empty()) {
+        Some(message) => anyhow::bail!("{message}"),
+        None => anyhow::bail!("avifenc failed ({})", output.status),
+    }
 }
 
 #[cfg(test)]
@@ -166,6 +221,32 @@ mod tests {
         for name in ["001.jpg", "001.png"] {
             assert!(dir.path().join(name).is_file());
         }
+    }
+
+    #[test]
+    #[ignore = "needs avifenc; run with --ignored"]
+    fn compresses_bmp_and_tiff_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["001.bmp", "002.tif", "003.tiff"] {
+            page(|v| Rgb([v, v / 2, 255 - v])).save(dir.path().join(name)).unwrap();
+        }
+        assert_eq!(encode_directory(dir.path(), CompressOptions::default()).unwrap(), 3);
+        let mut left: Vec<_> = fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        left.sort();
+        assert_eq!(left, ["001.avif", "002.avif", "003.avif"]);
+    }
+
+    #[test]
+    #[ignore = "needs avifenc; run with --ignored"]
+    fn reports_pages_that_cannot_be_encoded() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("001.jpg"), "not a jpeg").unwrap();
+        let error = encode_directory(dir.path(), CompressOptions::default()).unwrap_err().to_string();
+        assert!(error.contains("1 of 1 pages") && error.contains("001.jpg"), "{error}");
+        // With a good page beside it, that one is still compressed.
+        crate::util::write_test_page(&dir.path().join("002.jpg"), 600, 900);
+        assert_eq!(encode_directory(dir.path(), CompressOptions::default()).unwrap(), 1);
+        assert!(dir.path().join("001.jpg").is_file());
     }
 
     #[test]
@@ -201,8 +282,8 @@ mod tests {
         let lossless = CompressOptions { lossless: true, ..CompressOptions::default() };
 
         let rgb = dir.path().join("rgb.avif");
-        assert!(run_avifenc(&src, &rgb, lossless, false));
-        assert!(encode_replacing(&src, lossless).unwrap(), "should replace the PNG");
+        run_avifenc(&src, &rgb, lossless, false).unwrap();
+        assert_eq!(encode_replacing(&src, lossless).unwrap(), Encoded::Replaced);
         let grey = dir.path().join("001.avif");
 
         assert_eq!(image::open(&grey).unwrap().to_rgb8(), original, "lossless means lossless");

@@ -9,15 +9,15 @@ use super::{Pages, cover_entry, is_comicinfo_entry};
 use crate::util::tool;
 
 /// Returns the image counts and the raw ComicInfo.xml, if any.
-pub(super) fn read_summary(path: &Path) -> Result<(Pages, Option<String>)> {
+pub(super) fn read_summary(path: &Path) -> Result<(Pages, Option<Vec<u8>>)> {
     read_summary_of(path, &list_entries(path)?)
 }
 
 /// Like `read_summary`, for entries already listed.
-pub(super) fn read_summary_of(path: &Path, entries: &[String]) -> Result<(Pages, Option<String>)> {
+pub(super) fn read_summary_of(path: &Path, entries: &[String]) -> Result<(Pages, Option<Vec<u8>>)> {
     let pages = Pages::count(entries.iter().map(String::as_str));
     let xml = match entries.iter().find(|e| is_comicinfo_entry(e)) {
-        Some(name) => Some(String::from_utf8_lossy(&extract_to_memory(path, name)?).into_owned()),
+        Some(name) => Some(extract_to_memory(path, name)?),
         None => None,
     };
 

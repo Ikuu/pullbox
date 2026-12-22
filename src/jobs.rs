@@ -10,6 +10,7 @@ use std::thread;
 use anyhow::Result;
 
 use crate::library::{ComicRecord, Database};
+use crate::util::run_worker;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JobKind {
@@ -139,17 +140,6 @@ fn run(
     }
     progress(paths.len(), String::new());
     Ok(report)
-}
-
-// A panic must wake the UI just like a normal completion.
-pub fn run_worker<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
-        .unwrap_or_else(|_| Err(anyhow::anyhow!("background operation stopped unexpectedly")))
-}
-
-#[test]
-fn reports_worker_panics() {
-    assert!(run_worker::<()>(|| panic!("interrupted")).is_err());
 }
 
 #[test]

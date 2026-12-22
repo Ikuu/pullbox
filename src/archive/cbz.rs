@@ -1,28 +1,35 @@
 //! CBZ (zip) archives, read and written in-process.
 
+use std::borrow::Cow;
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, Write};
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use super::{Pages, cover_entry, is_comicinfo_entry, sorted_pages};
 use crate::comicinfo;
 
+/// The names of an archive's entries, folders included.
+pub(crate) fn entry_names<R: Read + Seek>(archive: &ZipArchive<R>) -> zip::result::ZipResult<Vec<String>> {
+    archive.file_names().map(|name| name.map(Cow::into_owned)).collect()
+}
+
 /// Returns the image counts and the raw ComicInfo.xml, if any.
-pub(super) fn read_summary(path: &Path) -> Result<(Pages, Option<String>)> {
+pub(super) fn read_summary(path: &Path) -> Result<(Pages, Option<Vec<u8>>)> {
     let file = File::open(path)?;
     let mut archive = ZipArchive::new(BufReader::new(file)).context("not a valid zip archive")?;
 
-    let pages = Pages::count(archive.file_names());
-    let info_entry = archive.file_names().find(|n| is_comicinfo_entry(n)).map(str::to_owned);
+    let names = entry_names(&archive)?;
+    let pages = Pages::count(names.iter().map(String::as_str));
+    let info_entry = names.iter().find(|n| is_comicinfo_entry(n));
 
     let xml = match info_entry {
         Some(name) => {
-            let mut xml = String::new();
-            archive.by_name(&name)?.read_to_string(&mut xml)?;
+            let mut xml = Vec::new();
+            archive.by_name(name)?.read_to_end(&mut xml)?;
             Some(xml)
         }
         None => None,
@@ -33,17 +40,18 @@ pub(super) fn read_summary(path: &Path) -> Result<(Pages, Option<String>)> {
 
 pub fn read_cover(path: &Path) -> Result<Option<Vec<u8>>> {
     let mut archive = ZipArchive::new(BufReader::new(File::open(path)?)).context("not a valid zip archive")?;
-    let Some(name) = cover_entry(archive.file_names()).map(str::to_owned) else {
+    let names = entry_names(&archive)?;
+    let Some(name) = cover_entry(names.iter().map(String::as_str)) else {
         return Ok(None);
     };
     let mut bytes = Vec::new();
-    archive.by_name(&name)?.read_to_end(&mut bytes)?;
+    archive.by_name(name)?.read_to_end(&mut bytes)?;
     Ok(Some(bytes))
 }
 
 pub fn page_names(path: &Path) -> Result<Vec<String>> {
     let archive = ZipArchive::new(BufReader::new(File::open(path)?)).context("not a valid zip archive")?;
-    Ok(sorted_pages(archive.file_names()))
+    Ok(sorted_pages(entry_names(&archive)?.iter().map(String::as_str)))
 }
 
 /// Opens a CBZ and reads entries from it one at a time.
@@ -63,11 +71,26 @@ impl Reader {
     }
 }
 
-/// Extracts the whole archive into `dest`. Entries with unsafe paths
-/// (absolute, or escaping via `..`) are rejected by the zip crate.
+/// Extracts the whole archive into `dest`. One with links, or paths that lead
+/// elsewhere (absolute, or escaping via `..`), is refused: comics have no use
+/// for them, and they could have files outside `dest` read or overwritten.
 pub fn extract_all(path: &Path, dest: &Path) -> Result<()> {
     let mut archive = ZipArchive::new(BufReader::new(File::open(path)?)).context("not a valid zip archive")?;
-    archive.extract(dest)?;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i)?;
+        let target = match entry.enclosed_name() {
+            Some(name) if !entry.is_symlink() => dest.join(name),
+            _ => bail!("unsafe entry in archive: {}", entry.name()?),
+        };
+        if entry.is_dir() {
+            std::fs::create_dir_all(&target)?;
+            continue;
+        }
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::io::copy(&mut entry, &mut File::create(&target)?)?;
+    }
     Ok(())
 }
 
@@ -117,7 +140,7 @@ pub fn write_comic_info(path: &Path, xml: &str) -> Result<()> {
         let mut writer = ZipWriter::new(BufWriter::new(temp.as_file_mut()));
         for i in 0..archive.len() {
             let entry = archive.by_index_raw(i)?;
-            if !is_comicinfo_entry(entry.name()) {
+            if !is_comicinfo_entry(&entry.name()?) {
                 writer.raw_copy_file(entry)?;
             }
         }
@@ -165,7 +188,7 @@ mod tests {
 
         let (pages, xml) = read_summary(&path).unwrap();
         assert_eq!(pages, Pages { total: 2, recompressible: 2 });
-        assert!(xml.unwrap().contains("New"));
+        assert!(comicinfo::decode(&xml.unwrap()).unwrap().contains("New"));
 
         let mut archive = ZipArchive::new(File::open(&path).unwrap()).unwrap();
         let mut page = String::new();
@@ -184,6 +207,27 @@ mod tests {
         let path = dir.path().join("test.cbz");
         make_cbz(&path, None);
         write_comic_info(&path, "<ComicInfo><Series>Added</Series></ComicInfo>").unwrap();
-        assert!(read_summary(&path).unwrap().1.unwrap().contains("Added"));
+        assert!(comicinfo::decode(&read_summary(&path).unwrap().1.unwrap()).unwrap().contains("Added"));
+    }
+
+    #[test]
+    fn unpacking_never_leaves_the_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let (outside, dest) = (dir.path().join("outside"), dir.path().join("dest"));
+        for folder in [&outside, &dest] {
+            std::fs::create_dir(folder).unwrap();
+        }
+        let path = dir.path().join("a.cbz");
+        let mut writer = ZipWriter::new(File::create(&path).unwrap());
+        let options = SimpleFileOptions::default();
+        writer.start_file("001.jpg", options).unwrap();
+        writer.add_symlink("pages", outside.to_str().unwrap(), options).unwrap();
+        writer.start_file("pages/002.jpg", options).unwrap();
+        writer.finish().unwrap();
+
+        let error = extract_all(&path, &dest).unwrap_err().to_string();
+        assert_eq!(error, "unsafe entry in archive: pages");
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0, "written through a link");
+        assert!(!dest.join("pages").is_symlink());
     }
 }

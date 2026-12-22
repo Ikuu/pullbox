@@ -103,7 +103,7 @@ impl DetailsPane {
         let path = key.path.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = archive::read_comic_info(&path).map_err(|e| format!("{e:#}"));
+            let result = crate::util::run_worker(|| archive::read_comic_info(&path)).map_err(|e| format!("{e:#}"));
             // The pane may have moved on to another comic; that's fine.
             let _ = tx.send(result);
             ctx.request_repaint();

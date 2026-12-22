@@ -1,29 +1,25 @@
 use super::*;
+use crate::comicinfo::ComicInfo;
 
 impl PullboxApp {
     // ----- metadata editing -----
 
-    pub(super) fn open_editor(&mut self, paths: Vec<PathBuf>) {
-        if paths.is_empty() {
-            return;
+    pub(super) fn open_editor(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
+        if !paths.is_empty() && !self.job_running() {
+            self.read_details(ctx, ReadFor::Editor, paths);
         }
-        if self.job_running() {
-            return;
-        }
+    }
 
-        let infos: Result<Vec<_>> = paths
-            .iter()
-            .map(|p| archive::read_comic_info(p).map_err(|e| e.context(p.display().to_string())))
-            .collect();
+    /// Opens the editor for comics whose details have been read.
+    pub(super) fn edit_details(&mut self, paths: Vec<PathBuf>, infos: Vec<Result<ComicInfo>>) {
+        let infos: Result<Vec<ComicInfo>> =
+            paths.iter().zip(infos).map(|(path, info)| info.map_err(|e| e.context(path.display().to_string()))).collect();
         let infos = match infos {
             Ok(infos) => infos,
             Err(e) => return self.report_error(Err(e)),
         };
 
-        let has_cbr = self
-            .comics
-            .iter()
-            .any(|c| c.format == Format::Cbr && paths.contains(&c.path));
+        let has_cbr = self.comics_at(&paths).iter().any(|c| c.format == Format::Cbr);
         let read_only = has_cbr.then(|| "CBR files are read-only — convert them to CBZ to edit".to_owned());
 
         let all_manga = paths.iter().all(|p| self.kind_of(p) == LibraryKind::Manga);
@@ -34,7 +30,13 @@ impl PullboxApp {
             // Offered as an unsaved change, so it's visible and can be undone.
             editor.fill(&[("Manga", MANGA_DEFAULT.to_owned())]);
         }
-        self.editor = Some(editor);
+        self.modals.push(Modal::Editor(editor));
+    }
+
+    /// The comics at `paths`, in that order.
+    pub(super) fn comics_at(&self, paths: &[PathBuf]) -> Vec<&ComicRecord> {
+        let by_path: HashMap<&Path, &ComicRecord> = self.comics.iter().map(|c| (c.path.as_path(), c)).collect();
+        paths.iter().filter_map(|p| by_path.get(p.as_path()).copied()).collect()
     }
 
     /// Writes metadata changes, which may differ per comic, in the background.
@@ -72,8 +74,7 @@ impl PullboxApp {
     /// The comics at `paths` that can be written, in the user's (display)
     /// order. CBRs can't be, so they're skipped with a warning.
     pub(super) fn writable_comics(&mut self, paths: &[PathBuf]) -> Vec<ComicRecord> {
-        let by_path: HashMap<&Path, &ComicRecord> = self.comics.iter().map(|c| (c.path.as_path(), c)).collect();
-        let comics: Vec<&ComicRecord> = paths.iter().filter_map(|p| by_path.get(p.as_path()).copied()).collect();
+        let comics = self.comics_at(paths);
         let writable: Vec<ComicRecord> = comics.iter().filter(|c| c.format != Format::Cbr).map(|&c| c.clone()).collect();
         let skipped = comics.len() - writable.len();
         if skipped > 0 {
@@ -93,8 +94,7 @@ impl PullboxApp {
             return;
         }
         let ignored = self.settings.comicvine_ignored_publishers.clone();
-        self.comicvine_dialog = Some(ComicVineDialog::new(targets, api_key, ignored, "Apply", ctx));
-        self.lookup_fills_editor = false;
+        self.modals.push(Modal::ComicVine(ComicVineDialog::new(targets, api_key, ignored, "Apply", ctx)));
     }
 
     pub(super) fn open_anilist(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
@@ -106,17 +106,16 @@ impl PullboxApp {
         if targets.is_empty() {
             return;
         }
-        self.anilist_dialog = Some(AniListDialog::new(targets, "Apply", ctx));
-        self.lookup_fills_editor = false;
+        self.modals.push(Modal::AniList(AniListDialog::new(targets, "Apply", ctx)));
     }
 
     /// Looks up the comic being edited, searching with the form's current values.
     pub(super) fn look_up_from_editor(&mut self, ctx: &egui::Context) {
-        let Some(editor) = &self.editor else { return };
+        let Some(Modal::Editor(editor)) = self.modals.last() else { return };
         let paths = editor.targets().to_vec();
         if paths.len() > 1 {
             // Each comic gets its own match, which one shared form can't show.
-            self.editor = None;
+            self.modals.pop();
             return self.open_lookup(ctx, paths);
         }
 
@@ -136,8 +135,7 @@ impl PullboxApp {
             }
             lookup.year = editor.value("Year").parse().ok().or(lookup.year);
             let target = AniListTarget { path, file_name, lookup };
-            self.anilist_dialog = Some(AniListDialog::new(vec![target], "Use These Values", ctx));
-            self.lookup_fills_editor = true;
+            self.modals.push(Modal::AniList(AniListDialog::new(vec![target], "Use These Values", ctx)));
             return;
         }
 
@@ -152,8 +150,7 @@ impl PullboxApp {
         let Some(api_key) = self.comicvine_api_key() else { return };
         let target = ComicVineTarget { path, file_name, lookup };
         let ignored = self.settings.comicvine_ignored_publishers.clone();
-        self.comicvine_dialog = Some(ComicVineDialog::new(vec![target], api_key, ignored, "Use These Values", ctx));
-        self.lookup_fills_editor = true;
+        self.modals.push(Modal::ComicVine(ComicVineDialog::new(vec![target], api_key, ignored, "Use These Values", ctx)));
     }
 
     /// Looks comics up on Metron and shows what it would fill in that
@@ -165,8 +162,7 @@ impl PullboxApp {
             return;
         }
         let Some((user, password)) = self.settings.metron_login() else {
-            let message = "Enter your Metron username and password to add details from Metron.".to_owned();
-            self.settings_dialog = Some(SettingsDialog::new(self.settings.clone(), Some(message)));
+            self.open_settings(Some("Enter your Metron username and password to add details from Metron."));
             return;
         };
         let comics: Vec<PathBuf> = paths.into_iter().filter(|p| self.kind_of(p) == LibraryKind::Comic).collect();
@@ -177,18 +173,20 @@ impl PullboxApp {
         if targets.is_empty() {
             return;
         }
-        self.metron_fill = Some(MetronFillDialog::new(targets, (user, password), ctx));
+        self.modals.push(Modal::MetronFill(MetronFillDialog::new(targets, (user, password), ctx)));
     }
 
     pub(super) fn show_metron_fill(&mut self, ctx: &egui::Context) {
-        let Some(dialog) = &mut self.metron_fill else { return };
+        let Some(Modal::MetronFill(dialog)) = self.modals.last_mut() else { return };
         match dialog.show(ctx) {
             Some(MetronFillOutcome::Apply(edits)) => {
-                self.metron_fill = None;
+                self.modals.pop();
                 self.save_info(ctx, edits);
             }
             // Skip is only offered in Tidy Up.
-            Some(MetronFillOutcome::Skip | MetronFillOutcome::Cancel) => self.metron_fill = None,
+            Some(MetronFillOutcome::Skip | MetronFillOutcome::Cancel) => {
+                self.modals.pop();
+            }
             None => {}
         }
     }
@@ -196,50 +194,42 @@ impl PullboxApp {
     /// The API key, or `None` after asking the user to enter one.
     pub(super) fn comicvine_api_key(&mut self) -> Option<String> {
         if self.settings.comicvine_api_key.is_empty() {
-            let message = "Enter your ComicVine API key to look up comics.".to_owned();
-            self.settings_dialog = Some(SettingsDialog::new(self.settings.clone(), Some(message)));
+            self.open_settings(Some("Enter your ComicVine API key to look up comics."));
             return None;
         }
         Some(self.settings.comicvine_api_key.clone())
     }
 
-    pub(super) fn show_lookup_dialogs(&mut self, ctx: &egui::Context) {
-        let outcome = if let Some(dialog) = &mut self.comicvine_dialog {
-            let outcome = dialog.show(ctx);
-            // Saved straight away: ignoring a publisher isn't undone by Cancel.
-            if let Some(ignored) = dialog.take_ignored_publishers() {
-                self.settings.comicvine_ignored_publishers = ignored;
-                self.settings_writer.submit(&self.settings);
-            }
-            outcome
-        } else if let Some(dialog) = &mut self.anilist_dialog {
-            dialog.show(ctx)
-        } else {
-            return;
-        };
-        match outcome {
-            Some(ScrapeOutcome::Apply(edits)) => {
-                self.comicvine_dialog = None;
-                self.anilist_dialog = None;
-                match (&mut self.editor, edits.first()) {
-                    (Some(editor), Some((_, values))) if self.lookup_fills_editor => editor.fill(values),
-                    _ => self.save_info(ctx, edits),
+    /// Shows the ComicVine or AniList dialog.
+    pub(super) fn show_lookup(&mut self, ctx: &egui::Context) {
+        let outcome = match self.modals.last_mut() {
+            Some(Modal::ComicVine(dialog)) => {
+                let outcome = dialog.show(ctx);
+                // Saved straight away: ignoring a publisher isn't undone by Cancel.
+                if let Some(ignored) = dialog.take_ignored_publishers() {
+                    self.settings.comicvine_ignored_publishers = ignored;
+                    self.settings_writer.submit(&self.settings);
                 }
+                outcome
             }
-            // Skip is only offered in Tidy Up.
-            Some(ScrapeOutcome::Skip | ScrapeOutcome::Cancel) => {
-                self.comicvine_dialog = None;
-                self.anilist_dialog = None;
-            }
-            None => {}
+            Some(Modal::AniList(dialog)) => dialog.show(ctx),
+            _ => return,
+        };
+        let Some(outcome) = outcome else { return };
+        self.modals.pop();
+        // Skip is only offered in Tidy Up.
+        let ScrapeOutcome::Apply(edits) = outcome else { return };
+        match (self.modals.last_mut(), edits.first()) {
+            (Some(Modal::Editor(editor)), Some((_, values))) => editor.fill(values),
+            _ => self.save_info(ctx, edits),
         }
     }
 
     pub(super) fn show_settings_dialog(&mut self, ctx: &egui::Context) {
-        let Some(dialog) = &mut self.settings_dialog else { return };
+        let Some(Modal::Settings(dialog)) = self.modals.last_mut() else { return };
         match dialog.show(ctx) {
             Some(SettingsOutcome::Save(settings)) => {
-                self.settings_dialog = None;
+                self.modals.pop();
                 if settings.default_view != self.settings.default_view {
                     self.view_mode = settings.default_view;
                 }
@@ -257,7 +247,9 @@ impl PullboxApp {
                     self.report_error(reloaded);
                 }
             }
-            Some(SettingsOutcome::Cancel) => self.settings_dialog = None,
+            Some(SettingsOutcome::Cancel) => {
+                self.modals.pop();
+            }
             None => {}
         }
     }
@@ -268,12 +260,8 @@ impl PullboxApp {
         if self.job_running() {
             return;
         }
-        let targets: Vec<PathBuf> = self
-            .comics
-            .iter()
-            .filter(|c| c.needs_cbz_conversion() && paths.contains(&c.path))
-            .map(|c| c.path.clone())
-            .collect();
+        let targets: Vec<PathBuf> =
+            self.comics_at(&paths).into_iter().filter(|c| c.needs_cbz_conversion()).map(|c| c.path.clone()).collect();
         if targets.is_empty() {
             self.notify(ToastKind::Info, "Selected comics are already CBZ");
             return;
@@ -288,9 +276,8 @@ impl PullboxApp {
         }
 
         // Compressing again would change nothing: AVIF pages are never re-encoded.
-        let (already, targets): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|path| {
-            self.comics.iter().any(|c| c.path == *path && c.compressed)
-        });
+        let compressed: HashSet<&Path> = self.comics_at(&paths).into_iter().filter(|c| c.compressed).map(|c| c.path.as_path()).collect();
+        let (already, targets): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|path| compressed.contains(path.as_path()));
         if targets.is_empty() {
             let message = match already.len() {
                 1 => format!("Already compressed. {ALREADY_COMPRESSED}"),
@@ -303,19 +290,21 @@ impl PullboxApp {
         if let Err(e) = convert::check_avifenc() {
             return self.report_error(Err(e));
         }
-        self.compress_dialog = Some(CompressDialog::new(targets, already.len(), self.compress_options));
+        self.modals.push(Modal::Compress(CompressDialog::new(targets, already.len(), self.compress_options)));
     }
 
     pub(super) fn show_compress_dialog(&mut self, ctx: &egui::Context) {
-        let Some(dialog) = &mut self.compress_dialog else { return };
+        let Some(Modal::Compress(dialog)) = self.modals.last_mut() else { return };
         match dialog.show(ctx) {
             Some(CompressOutcome::Start { targets, options }) => {
-                self.compress_dialog = None;
+                self.modals.pop();
                 self.compress_options = options;
                 let work = move |path: &Path| ComicRecord::load(&convert::compress_avif(path, options)?);
                 self.start_job(ctx, JobKind::CompressAvif, targets, work);
             }
-            Some(CompressOutcome::Cancel) => self.compress_dialog = None,
+            Some(CompressOutcome::Cancel) => {
+                self.modals.pop();
+            }
             None => {}
         }
     }
@@ -330,16 +319,16 @@ impl PullboxApp {
         }
         let editor = self.db.bad_pages().and_then(|known| PageEditor::open(path, ctx, known, remove_bad));
         match editor {
-            Ok(editor) => self.page_editor = Some(editor),
+            Ok(editor) => self.modals.push(Modal::PageEditor(Box::new(editor))),
             Err(e) => self.report_error(Err(e)),
         }
     }
 
     pub(super) fn show_page_editor(&mut self, ctx: &egui::Context) {
-        let Some(editor) = &mut self.page_editor else { return };
+        let Some(Modal::PageEditor(editor)) = self.modals.last_mut() else { return };
         match editor.show(ctx) {
             Some(PageEditorOutcome::Save { path, stamp, pages }) => {
-                self.page_editor = None;
+                self.modals.pop();
                 if self.job_running() {
                     return;
                 }
@@ -350,7 +339,9 @@ impl PullboxApp {
                 };
                 self.start_job(ctx, JobKind::EditPages, vec![path], work);
             }
-            Some(PageEditorOutcome::Cancel) => self.page_editor = None,
+            Some(PageEditorOutcome::Cancel) => {
+                self.modals.pop();
+            }
             Some(PageEditorOutcome::MarkBad { pages, errors }) => self.mark_bad_pages(ctx, pages, &errors),
             None => {}
         }
@@ -390,8 +381,10 @@ impl PullboxApp {
     pub(super) fn bad_pages_changed(&mut self, ctx: &egui::Context) {
         match self.db.bad_pages() {
             Ok(known) => {
-                if let Some(editor) = &mut self.page_editor {
-                    editor.set_known(known.clone());
+                for modal in &mut self.modals {
+                    if let Modal::PageEditor(editor) = modal {
+                        editor.set_known(known.clone());
+                    }
                 }
                 if let Some(dialog) = &mut self.bad_pages {
                     dialog.set_known(known.clone(), ctx);

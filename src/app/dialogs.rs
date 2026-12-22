@@ -1,71 +1,18 @@
 use super::*;
 
 impl PullboxApp {
-    pub(super) fn modal_open(&self) -> bool {
-        self.editor.is_some()
-            || self.page_editor.is_some()
-            || self.compress_dialog.is_some()
-            || self.comicvine_dialog.is_some()
-            || self.anilist_dialog.is_some()
-            || self.metron_fill.is_some()
-            || self.settings_dialog.is_some()
-            || self.about.is_some()
-            || self.add_folder.is_some()
-            || self.story_arcs.is_some()
-            || self.show_errors
-            || self.confirm_quit
-    }
-
-    pub(super) fn show_errors_dialog(&mut self, ctx: &egui::Context) {
-        let Some(dialog) = self.errors.as_ref().filter(|_| self.show_errors) else { return };
-        if dialog.show(ctx) {
-            // Seen; nothing left to offer until the next scan or job.
-            self.errors = None;
-            self.show_errors = false;
-        }
-    }
-
-    /// Asks before quitting mid-job, so a comic isn't left half-rewritten.
-    pub(super) fn handle_close_request(&mut self, ctx: &egui::Context) {
-        if ctx.input(|i| i.viewport().close_requested()) && self.job.is_some() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.confirm_quit = !self.quit_when_idle;
-        }
-        if self.quit_when_idle && self.job.is_none() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        }
-
-        let Some(job) = self.job.as_ref().filter(|_| self.confirm_quit) else {
-            self.confirm_quit = false;
-            return;
-        };
-        match show_quit_dialog(ctx, job.handle.kind.title()) {
-            Some(QuitOutcome::StopAndQuit) => {
-                job.handle.cancel();
-                self.quit_when_idle = true;
-                self.confirm_quit = false;
-            }
-            Some(QuitOutcome::KeepRunning) => self.confirm_quit = false,
-            None => {}
-        }
-    }
-
     pub(super) fn show_editor(&mut self, ctx: &egui::Context) {
-        // Hidden while a dialog it opened (ComicVine, AniList, or Settings to
-        // enter an API key) is on top, so the two don't both react to keys
-        // like Escape.
-        if self.comicvine_dialog.is_some() || self.anilist_dialog.is_some() || self.settings_dialog.is_some() {
-            return;
-        }
-        let Some(editor) = &mut self.editor else { return };
+        let Some(Modal::Editor(editor)) = self.modals.last_mut() else { return };
         match editor.show(ctx) {
             Some(EditorOutcome::Save { targets, changes }) => {
-                self.editor = None;
+                self.modals.pop();
                 let edits = targets.into_iter().map(|path| (path, changes.clone())).collect();
                 self.save_info(ctx, edits);
             }
             Some(EditorOutcome::LookUp) => self.look_up_from_editor(ctx),
-            Some(EditorOutcome::Cancel) => self.editor = None,
+            Some(EditorOutcome::Cancel) => {
+                self.modals.pop();
+            }
             None => {}
         }
     }
@@ -121,17 +68,19 @@ impl PullboxApp {
             return;
         }
         let comics = self.comics_under(Some(folder));
-        self.story_arcs = Some(StoryArcsDialog::new(scope_label(Some(folder)), &comics));
+        self.modals.push(Modal::StoryArcs(StoryArcsDialog::new(scope_label(Some(folder)), &comics)));
     }
 
     pub(super) fn show_story_arcs(&mut self, ctx: &egui::Context) {
-        let Some(dialog) = &mut self.story_arcs else { return };
+        let Some(Modal::StoryArcs(dialog)) = self.modals.last_mut() else { return };
         match dialog.show(ctx) {
             Some(ArcsOutcome::Apply(edits)) => {
-                self.story_arcs = None;
+                self.modals.pop();
                 self.save_info(ctx, edits);
             }
-            Some(ArcsOutcome::Cancel) => self.story_arcs = None,
+            Some(ArcsOutcome::Cancel) => {
+                self.modals.pop();
+            }
             None => {}
         }
     }

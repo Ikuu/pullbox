@@ -8,6 +8,7 @@ use std::thread;
 
 use super::api::{Client, Media};
 use crate::comicvine::normalize_name;
+use crate::util::run_worker;
 
 /// Search AniList for `query`. `target` identifies which file (in the
 /// caller's list) the search is for.
@@ -33,14 +34,14 @@ impl Session {
         let (requests, request_rx) = channel::<Request>();
         let (event_tx, events) = channel();
         thread::spawn(move || {
-            let mut client = Client::new();
+            let client = Client::new();
             // Normalised query → results.
             let mut searches: HashMap<String, Vec<Media>> = HashMap::new();
             for Request { target, query } in request_rx {
                 let key = normalize_name(&query);
                 let event = match searches.get(&key) {
                     Some(results) => Event::Results { target, results: results.clone() },
-                    None => match client.search(&query) {
+                    None => match run_worker(|| client.search(&query)) {
                         Ok(results) => {
                             searches.insert(key, results.clone());
                             Event::Results { target, results }

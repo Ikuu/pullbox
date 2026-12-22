@@ -10,8 +10,8 @@ use egui::{Align2, RichText, Sense, Vec2, vec2};
 
 use super::widgets::{section, window_header};
 use super::{
-    AniListDialog, BadPagesDialog, BadPagesOutcome, ComicVineDialog, DetailsOutcome, DetailsReview, MetronFillDialog, MetronFillOutcome,
-    ScrapeOutcome, progress_bar,
+    AniListDialog, BadPagesDialog, BadPagesOutcome, ComicVineDialog, DetailsOutcome, DetailsReview, LookupDialog, MetronFillDialog,
+    MetronFillOutcome, ScrapeOutcome, progress_bar,
 };
 use crate::settings::TidySteps;
 use crate::theme;

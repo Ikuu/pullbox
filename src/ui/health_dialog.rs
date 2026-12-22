@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use egui::RichText;
 use rayon::prelude::*;
@@ -15,6 +15,7 @@ use super::widgets::window_header;
 use crate::archive::Format;
 use crate::archive::health::{self, Problem};
 use crate::theme;
+use crate::util::run_worker;
 
 /// Comics checked at once. The library is often on a network share, where
 /// a few reads at a time help but many just queue up.
@@ -104,7 +105,8 @@ impl HealthDialog {
                     if halt.load(Ordering::Relaxed) {
                         return;
                     }
-                    let _ = tx.send((i, health::check(path, full)));
+                    let problems = run_worker(|| Ok(health::check(path, full)));
+                    let _ = tx.send((i, problems.unwrap_or_else(|e| vec![Problem::Unreadable(format!("{e:#}"))])));
                     ctx.request_repaint();
                 });
             });
@@ -114,15 +116,20 @@ impl HealthDialog {
 
     fn poll(&mut self) {
         let Some(run) = &self.run else { return };
-        while let Ok((i, problems)) = run.results.try_recv() {
+        let ended = loop {
+            let (i, problems) = match run.results.try_recv() {
+                Ok(result) => result,
+                Err(e) => break e == TryRecvError::Disconnected,
+            };
             self.checked += 1;
             if !problems.is_empty() {
                 let (path, format) = self.comics[i].clone();
                 self.findings.push(Finding { path, format, problems });
             }
-        }
-        if self.checked == self.comics.len() {
+        };
+        if ended || self.checked == self.comics.len() {
             self.run = None;
+            self.stopped = self.checked < self.comics.len();
             self.findings.sort_by(|a, b| crate::util::natural_cmp(&a.path.to_string_lossy(), &b.path.to_string_lossy()));
         }
     }

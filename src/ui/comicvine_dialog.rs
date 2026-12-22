@@ -6,24 +6,15 @@ use std::path::PathBuf;
 
 use egui::{RichText, Ui};
 
+use super::lookup_dialog::{FieldValues, Frame, LookupDialog, Progress, Row, Sizes, match_preview};
 use super::widgets;
 use crate::comicvine::{self, Event, Issue, Lookup, Request, Session, Volume};
-
-pub type FieldValues = Vec<(&'static str, String)>;
 
 /// A comic to look up.
 pub struct Target {
     pub path: PathBuf,
     pub file_name: String,
     pub lookup: Lookup,
-}
-
-pub enum ScrapeOutcome {
-    /// Metadata to write, per comic.
-    Apply(Vec<(PathBuf, FieldValues)>),
-    /// Tidy Up: go on to the next step without applying anything.
-    Skip,
-    Cancel,
 }
 
 enum Status {
@@ -73,68 +64,24 @@ impl Item {
 pub struct ComicVineDialog {
     session: Session,
     items: Vec<Item>,
-    selected: usize,
-    /// Text of the button that applies the matches.
-    apply_label: &'static str,
-    /// A step of Tidy Up, which can be skipped.
-    tidy: bool,
+    frame: Frame,
     /// Publishers whose series are hidden and skipped by auto-matching.
     ignored_publishers: Vec<String>,
     /// Whether `ignored_publishers` changed since the app last saved it.
     ignored_changed: bool,
-    /// Height of the last match preview shown, measured so the results can
-    /// take the rest.
-    preview_height: Option<f32>,
 }
 
-/// Fields shown in the match preview.
-const PREVIEW_FIELDS: [&str; 8] = ["Series", "Volume", "Number", "Title", "Year", "Publisher", "Writer", "Penciller"];
-const SUMMARY_PREVIEW_CHARS: usize = 600;
-
-/// Sizes derived from the window, so the dialog always fits on screen.
-#[derive(Clone, Copy)]
-struct Sizes {
-    width: f32,
-    /// Height available between the header and footer.
-    body_height: f32,
-}
-
-impl Sizes {
-    /// Room for the title, separators and footer buttons.
-    const CHROME_HEIGHT: f32 = 150.0;
-    /// Tall enough for a match preview and a page of results; any taller and
-    /// the results list just grows.
-    const MAX_BODY_HEIGHT: f32 = 640.0;
-
-    fn for_screen(screen: egui::Rect) -> Self {
-        Self {
-            width: (screen.width() - 60.0).clamp(500.0, 1000.0),
-            body_height: (screen.height() - Self::CHROME_HEIGHT).clamp(200.0, Self::MAX_BODY_HEIGHT),
-        }
-    }
-
-    fn for_area(size: egui::Vec2) -> Self {
-        Self { width: size.x, body_height: (size.y - Self::CHROME_HEIGHT).max(200.0) }
-    }
-
-    fn list_width(self) -> f32 {
-        (self.width * 0.34).min(340.0)
-    }
-
-    /// The separator between the results and the match preview, with slack
-    /// so the details don't need to scroll.
-    const SEPARATOR_HEIGHT: f32 = 20.0;
-
-    /// The results get whatever the rows above them (`above`) and the match
-    /// preview leave.
-    fn volumes_height(self, above: f32, preview: f32) -> f32 {
-        (self.body_height - above - preview - Self::SEPARATOR_HEIGHT).max(150.0)
-    }
-
-    fn cover_height(self) -> f32 {
-        (self.body_height * 0.45).min(260.0)
-    }
-}
+/// Fields shown in the match preview, with their labels.
+const PREVIEW_FIELDS: [(&str, &str); 8] = [
+    ("Series", "Series"),
+    ("Volume", "Volume"),
+    ("Number", "Number"),
+    ("Title", "Title"),
+    ("Year", "Year"),
+    ("Publisher", "Publisher"),
+    ("Writer", "Writer"),
+    ("Penciller", "Penciller"),
+];
 
 impl ComicVineDialog {
     pub fn new(
@@ -168,22 +115,7 @@ impl ComicVineDialog {
             })
             .collect();
 
-        Self {
-            session,
-            items,
-            selected: 0,
-            apply_label,
-            tidy: false,
-            ignored_publishers,
-            ignored_changed: false,
-            preview_height: None,
-        }
-    }
-
-    /// Makes it a step of Tidy Up: it can be skipped, and Cancel stops tidying.
-    pub fn in_tidy_up(mut self) -> Self {
-        self.tidy = true;
-        self
+        Self { session, items, frame: Frame::new(apply_label), ignored_publishers, ignored_changed: false }
     }
 
     /// The ignored publishers, if the user changed them since the last call.
@@ -191,58 +123,35 @@ impl ComicVineDialog {
         std::mem::take(&mut self.ignored_changed).then(|| self.ignored_publishers.clone())
     }
 
-    pub fn show(&mut self, ctx: &egui::Context) -> Option<ScrapeOutcome> {
-        let sizes = Sizes::for_screen(ctx.content_rect());
-        let modal = egui::Modal::new(egui::Id::new("comicvine_dialog")).show(ctx, |ui| {
-            ui.set_width(sizes.width);
-            self.layout(ui, sizes)
-        });
-
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            return Some(ScrapeOutcome::Cancel);
-        }
-        modal.inner
-    }
-
-    /// The dialog's contents, filling `size` of Tidy Up's window.
-    pub fn contents(&mut self, ui: &mut Ui, size: egui::Vec2) -> Option<ScrapeOutcome> {
-        self.layout(ui, Sizes::for_area(size))
-    }
-
-    fn layout(&mut self, ui: &mut Ui, sizes: Sizes) -> Option<ScrapeOutcome> {
-        self.receive_events();
-        ui.horizontal(|ui| {
-            ui.heading("ComicVine");
-            ui.label(RichText::new(self.progress_text()).weak());
-            if self.items.iter().any(|i| matches!(i.status, Status::Searching)) {
-                ui.spinner();
+    fn toggle_ignored(&mut self, publisher: String) {
+        if self.ignored_publishers.contains(&publisher) {
+            self.ignored_publishers.retain(|p| *p != publisher);
+        } else {
+            for item in &mut self.items {
+                if item.publisher_filter.as_ref() == Some(&publisher) {
+                    item.publisher_filter = None;
+                }
             }
-        });
-        ui.separator();
-        ui.horizontal_top(|ui| {
-            ui.set_max_height(sizes.body_height);
-            ui.vertical(|ui| {
-                ui.set_width(sizes.list_width());
-                self.item_list(ui, sizes);
-            });
-            ui.separator();
-            // Scrolls if the details don't fit, e.g. on a short window.
-            // The explicit vertical layout matters: a scroll area inherits
-            // the surrounding (horizontal) layout otherwise.
-            let details_width = ui.available_width();
-            egui::ScrollArea::vertical()
-                .id_salt("comicvine_details")
-                .max_height(sizes.body_height)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.vertical(|ui| {
-                        ui.set_width(details_width);
-                        self.item_details(ui, sizes);
-                    });
-                });
-        });
-        ui.separator();
-        self.footer(ui)
+            self.ignored_publishers.push(publisher);
+            self.ignored_publishers.sort_by_key(|p| p.to_lowercase());
+        }
+        self.session.set_ignored_publishers(self.ignored_publishers.clone());
+        self.ignored_changed = true;
+    }
+
+    fn set_unmatched(&mut self, target: usize, status: Status) {
+        let item = &mut self.items[target];
+        item.status = status;
+        item.apply = false;
+    }
+
+}
+
+impl LookupDialog for ComicVineDialog {
+    const SOURCE: &'static str = "ComicVine";
+
+    fn frame(&mut self) -> &mut Frame {
+        &mut self.frame
     }
 
     fn receive_events(&mut self) {
@@ -269,70 +178,27 @@ impl ComicVineDialog {
         }
     }
 
-    fn toggle_ignored(&mut self, publisher: String) {
-        if self.ignored_publishers.contains(&publisher) {
-            self.ignored_publishers.retain(|p| *p != publisher);
-        } else {
-            for item in &mut self.items {
-                if item.publisher_filter.as_ref() == Some(&publisher) {
-                    item.publisher_filter = None;
+    fn rows(&mut self) -> Vec<Row<'_>> {
+        let progress = |item: &Item| {
+            match &item.status {
+                Status::Searching => Progress::Searching,
+                Status::Matched { volume, issue, .. } => {
+                    let year = volume.start_year().map(|y| format!(" ({y})")).unwrap_or_default();
+                    Progress::Matched(format!("{}{year} #{}", volume.name, issue.issue_number))
                 }
+                Status::NoMatch => Progress::NoMatch,
+                Status::Failed(_) => Progress::Failed,
             }
-            self.ignored_publishers.push(publisher);
-            self.ignored_publishers.sort_by_key(|p| p.to_lowercase());
-        }
-        self.session.set_ignored_publishers(self.ignored_publishers.clone());
-        self.ignored_changed = true;
-    }
-
-    fn set_unmatched(&mut self, target: usize, status: Status) {
-        let item = &mut self.items[target];
-        item.status = status;
-        item.apply = false;
-    }
-
-    fn progress_text(&self) -> String {
-        let pending = self.items.iter().filter(|i| matches!(i.status, Status::Searching)).count();
-        let matched = self.items.iter().filter(|i| matches!(i.status, Status::Matched { .. })).count();
-        let mut text = format!("{matched} of {} matched", self.items.len());
-        if pending > 0 {
-            text += &format!(", {pending} searching…");
-        }
-        text
-    }
-
-    fn item_list(&mut self, ui: &mut Ui, sizes: Sizes) {
-        egui::ScrollArea::vertical()
-            .id_salt("comicvine_items")
-            .max_height(sizes.body_height)
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                for (index, item) in self.items.iter_mut().enumerate() {
-                    ui.horizontal(|ui| {
-                        let matched = matches!(item.status, Status::Matched { .. });
-                        ui.add_enabled(matched, egui::Checkbox::without_text(&mut item.apply))
-                            .on_hover_text("Apply this match");
-                        ui.vertical(|ui| {
-                            let label = ui.add(widgets::selectable(self.selected == index, &item.file_name));
-                            if label.clicked() {
-                                self.selected = index;
-                            }
-                            match status_line(&item.status) {
-                                Some(text) => {
-                                    ui.label(text);
-                                }
-                                None => widgets::loading_small(ui, "Searching…"),
-                            }
-                        });
-                    });
-                    ui.add_space(2.0);
-                }
-            });
+        };
+        self.items
+            .iter_mut()
+            .map(|item| Row { progress: progress(item), file_name: &item.file_name, apply: &mut item.apply })
+            .collect()
     }
 
     fn item_details(&mut self, ui: &mut Ui, sizes: Sizes) {
-        let Some(item) = self.items.get_mut(self.selected) else { return };
-        let target = self.selected;
+        let target = self.frame.selected;
+        let Some(item) = self.items.get_mut(target) else { return };
         let top = ui.cursor().top();
 
         ui.horizontal(|ui| {
@@ -412,10 +278,9 @@ impl ComicVineDialog {
         }
         ui.label(RichText::new(hint + ":").small().weak());
         let above = ui.cursor().top() - top;
-        let preview_height = self.preview_height.unwrap_or(sizes.cover_height());
         egui::ScrollArea::vertical()
             .id_salt("comicvine_volumes")
-            .max_height(sizes.volumes_height(above, preview_height))
+            .max_height(sizes.results_height(above, self.frame.preview_height(sizes)))
             // A fixed height, so the preview below doesn't jump as results change.
             .auto_shrink(false)
             .show(ui, |ui| {
@@ -467,7 +332,10 @@ impl ComicVineDialog {
         let preview_top = ui.cursor().top();
         match &item.status {
             Status::Searching => widgets::loading(ui, &format!("Finding issue #{}…", item.number.trim())),
-            Status::Matched { issue, values, .. } => match_preview(ui, issue, values, sizes.cover_height()),
+            Status::Matched { issue, values, .. } => {
+                let cover = issue.image.as_ref().map(|image| image.small_url.as_str());
+                match_preview(ui, Self::SOURCE, cover, &issue.site_detail_url, &PREVIEW_FIELDS, values, sizes.cover_height());
+            }
             Status::NoMatch => {
                 ui.label(format!(
                     "No issue #{} found. Pick a different series above, or change the search.",
@@ -479,41 +347,12 @@ impl ComicVineDialog {
             }
         }
 
-        // Other states keep the preview's space, so the dialog doesn't resize
-        // as a match loads.
-        if matches!(item.status, Status::Matched { .. }) {
-            widgets::remember_height(ui, &mut self.preview_height, preview_top);
-        } else {
-            widgets::pad_to_height(ui, preview_top, preview_height);
-        }
+        let matched = matches!(item.status, Status::Matched { .. });
+        self.frame.settle_preview(ui, preview_top, matched, sizes);
 
         if let Some(publisher) = toggle_ignored {
             self.toggle_ignored(publisher);
         }
-    }
-
-    fn footer(&mut self, ui: &mut Ui) -> Option<ScrapeOutcome> {
-        let mut outcome = None;
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Only fields ComicVine has values for are changed.").small().weak());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let count = self.items.iter().filter(|i| i.apply).count();
-                let apply = egui::Button::new(match count {
-                    1 => self.apply_label.to_owned(),
-                    _ => format!("{} ({count} comics)", self.apply_label),
-                });
-                if ui.add_enabled(count > 0, apply).clicked() {
-                    outcome = Some(ScrapeOutcome::Apply(self.to_apply()));
-                }
-                if self.tidy && ui.button("Skip").on_hover_text("Go on to the next step without changing these comics").clicked() {
-                    outcome = Some(ScrapeOutcome::Skip);
-                }
-                if ui.button(if self.tidy { "Stop Tidying" } else { "Cancel" }).clicked() {
-                    outcome = Some(ScrapeOutcome::Cancel);
-                }
-            });
-        });
-        outcome
     }
 
     fn to_apply(&self) -> Vec<(PathBuf, FieldValues)> {
@@ -526,20 +365,6 @@ impl ComicVineDialog {
             })
             .collect()
     }
-}
-
-/// `None` while searching, which shows a spinner instead.
-fn status_line(status: &Status) -> Option<RichText> {
-    let text = match status {
-        Status::Searching => return None,
-        Status::Matched { volume, issue, .. } => {
-            let year = volume.start_year().map(|y| format!(" ({y})")).unwrap_or_default();
-            format!("✔ {}{year} #{}", volume.name, issue.issue_number)
-        }
-        Status::NoMatch => "✖ No match".to_owned(),
-        Status::Failed(_) => "⚠ Error".to_owned(),
-    };
-    Some(RichText::new(text).small())
 }
 
 /// Distinct values with how often each occurs, in ascending order.
@@ -558,41 +383,4 @@ fn volume_label(volume: &Volume) -> String {
         name => format!(" — {name}"),
     };
     format!("{}{year}{publisher} — {} issues", volume.name, volume.count_of_issues)
-}
-
-fn match_preview(ui: &mut Ui, issue: &Issue, values: &FieldValues, cover_height: f32) {
-    let value = |field: &str| values.iter().find(|(f, _)| *f == field).map_or("", |(_, v)| v.as_str());
-
-    ui.horizontal_top(|ui| {
-        if let Some(image) = &issue.image {
-            let cover = egui::Image::new(&image.small_url).max_height(cover_height).max_width(cover_height / 1.5);
-            ui.add(cover);
-        }
-        ui.vertical(|ui| {
-            // Long values (titles, credit lists) wrap beside the cover rather
-            // than widening the dialog. Leaves room for the label column.
-            let value_width = (ui.available_width() - 80.0).max(100.0);
-            egui::Grid::new("comicvine_preview")
-                .num_columns(2)
-                .spacing([12.0, 4.0])
-                .max_col_width(value_width)
-                .show(ui, |ui| {
-                    for field in PREVIEW_FIELDS {
-                        ui.label(RichText::new(field).weak());
-                        ui.add(egui::Label::new(value(field)).wrap());
-                        ui.end_row();
-                    }
-                });
-            let summary = value("Summary");
-            if !summary.is_empty() {
-                ui.add_space(6.0);
-                let preview: String = summary.chars().take(SUMMARY_PREVIEW_CHARS).collect();
-                let ellipsis = if summary.chars().count() > SUMMARY_PREVIEW_CHARS { "…" } else { "" };
-                ui.label(RichText::new(format!("{preview}{ellipsis}")).small());
-            }
-            if !issue.site_detail_url.is_empty() {
-                ui.hyperlink_to("View on ComicVine", &issue.site_detail_url);
-            }
-        });
-    });
 }

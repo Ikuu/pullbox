@@ -24,6 +24,9 @@ pub type Issues = BTreeSet<u32>;
 const TRADE_MIN_PAGES: u32 = 60;
 /// Longer ranges are taken to be typos rather than real ones.
 const MAX_RANGE: u32 = 2000;
+/// The most issues in a row that are taken to be missing. Longer than the
+/// longest-running weeklies, such as The Beano with over 4000.
+const MAX_GAP: u32 = 5000;
 
 /// What a comic is, as far as the series check is concerned.
 #[derive(Debug, PartialEq, Eq)]
@@ -390,7 +393,7 @@ pub fn check(
             owned.extend(trade.contents.issues().into_iter().flatten());
         }
         let highest = owned.last().copied();
-        let missing = (1..=highest.unwrap_or(0)).filter(|n| !owned.contains(n)).collect();
+        let missing = gaps(&owned);
         let end = metron.ends.get(&name);
         let ended_at = end.and_then(SeriesEnd::ended_at);
         let missing_at_end = match (highest, ended_at) {
@@ -422,6 +425,20 @@ pub fn check(
     }
     report.series.sort_by(|a, b| natural_cmp(&a.series, &b.series));
     report
+}
+
+/// The issues missing between #1 and the highest of `owned`. A gap too long
+/// to be missing issues is left out: a number like 20240115 is a date, say.
+fn gaps(owned: &Issues) -> Issues {
+    let mut missing = Issues::new();
+    let mut next = 1;
+    for &issue in owned {
+        if issue > next && issue - next <= MAX_GAP {
+            missing.extend(next..issue);
+        }
+        next = issue.saturating_add(1);
+    }
+    missing
 }
 
 fn file_name(path: &Path) -> String {
@@ -502,6 +519,15 @@ mod tests {
 
     fn issues(list: &str) -> Issues {
         parse_issue_list(list).unwrap()
+    }
+
+    #[test]
+    fn a_date_as_the_issue_number_is_not_a_gap() {
+        let issues = |numbers: &[u32]| numbers.iter().copied().collect::<Issues>();
+        assert_eq!(gaps(&issues(&[2, 5])), issues(&[1, 3, 4]));
+        assert_eq!(gaps(&issues(&[1, 3, 20240115])), issues(&[2]));
+        assert!(gaps(&issues(&[0, 1, u32::MAX])).is_empty());
+        assert_eq!(gaps(&issues(&[4000])).len(), 3999);
     }
 
     #[test]

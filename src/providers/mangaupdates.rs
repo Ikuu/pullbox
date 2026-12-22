@@ -8,21 +8,19 @@
 //! behind the chapters out in Japan.
 
 use std::collections::HashSet;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
+use super::http::{Http, Service};
 use crate::comicvine::normalize_name;
 
 const BASE_URL: &str = "https://api.mangaupdates.com/v1";
-const USER_AGENT: &str = concat!("pullbox/", env!("CARGO_PKG_VERSION"));
 /// MangaUpdates doesn't publish a rate limit, only asks for spacing.
-const MIN_REQUEST_INTERVAL: Duration = Duration::from_millis(1000);
-/// Longest `Retry-After` worth waiting for.
-const MAX_RETRY_WAIT: Duration = Duration::from_secs(60);
+static SERVICE: Service =
+    Service::new("MangaUpdates", Duration::from_secs(1), &[429, 503], Duration::from_secs(60), Duration::from_secs(30));
 /// A range of chapters released together ("87-88") longer than this is
 /// counted as its last chapter alone: it's a batch of old ones.
 const MAX_RANGE: u32 = 30;
@@ -136,24 +134,18 @@ struct Group {
 }
 
 pub struct Client {
-    agent: ureq::Agent,
-    last_request: Option<Instant>,
+    http: Http,
 }
 
 impl Client {
     pub fn new() -> Self {
-        let config = ureq::Agent::config_builder()
-            .user_agent(USER_AGENT)
-            .timeout_global(Some(Duration::from_secs(30)))
-            .http_status_as_error(false)
-            .build();
-        Self { agent: ureq::Agent::new_with_config(config), last_request: None }
+        Self { http: Http::new(&SERVICE) }
     }
 
     /// The series with one of these names, trying each in turn, if
     /// MangaUpdates has one: one with the name itself, or failing that, one
     /// whose title has every word of a name (see [`close_match`]).
-    pub fn find_series(&mut self, names: &[String]) -> Result<Option<Series>> {
+    pub fn find_series(&self, names: &[String]) -> Result<Option<Series>> {
         let mut results = Vec::new();
         for name in names {
             let found: SearchResponse = self.post("/series/search", serde_json::json!({ "search": name, "perpage": 25 }))?;
@@ -167,13 +159,13 @@ impl Client {
 
     /// The series MangaUpdates finds for `name`, most relevant first, for
     /// choosing one by hand.
-    pub fn search(&mut self, name: &str) -> Result<Vec<Series>> {
+    pub fn search(&self, name: &str) -> Result<Vec<Series>> {
         let found: SearchResponse = self.post("/series/search", serde_json::json!({ "search": name, "perpage": 25 }))?;
         Ok(found.results.iter().map(series).collect())
     }
 
     /// A series' newest releases, newest first.
-    pub fn releases(&mut self, series_id: u64) -> Result<Vec<Release>> {
+    pub fn releases(&self, series_id: u64) -> Result<Vec<Release>> {
         let body = serde_json::json!({
             "search": series_id.to_string(),
             "search_type": "series",
@@ -193,42 +185,13 @@ impl Client {
             .collect())
     }
 
-    fn post<T: DeserializeOwned>(&mut self, path: &str, body: serde_json::Value) -> Result<T> {
-        for attempt in 0..2 {
-            self.throttle();
-            let mut response = self
-                .agent
-                .post(format!("{BASE_URL}{path}"))
-                .header("Accept", "application/json")
-                .send_json(&body)
-                .context("could not reach MangaUpdates")?;
-            match response.status().as_u16() {
-                200 => return response.body_mut().read_json().context("unexpected response from MangaUpdates"),
-                429 | 503 => {
-                    let wait = response
-                        .headers()
-                        .get("Retry-After")
-                        .and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok())
-                        .map(Duration::from_secs);
-                    match wait {
-                        Some(wait) if attempt == 0 && wait <= MAX_RETRY_WAIT => thread::sleep(wait),
-                        _ => bail!("MangaUpdates is busy (rate limit); try again later"),
-                    }
-                }
-                status => bail!("MangaUpdates returned HTTP {status}"),
-            }
+    fn post<T: DeserializeOwned>(&self, path: &str, body: serde_json::Value) -> Result<T> {
+        let url = format!("{BASE_URL}{path}");
+        let mut response = self.http.send(|agent| agent.post(&url).header("Accept", "application/json").send_json(&body))?;
+        match response.status().as_u16() {
+            200 => response.body_mut().read_json().context("unexpected response from MangaUpdates"),
+            status => bail!("MangaUpdates returned HTTP {status}"),
         }
-        bail!("MangaUpdates is busy (rate limit); try again later")
-    }
-
-    /// Sleeps so requests are at least `MIN_REQUEST_INTERVAL` apart.
-    fn throttle(&mut self) {
-        if let Some(last) = self.last_request
-            && last.elapsed() < MIN_REQUEST_INTERVAL
-        {
-            thread::sleep(MIN_REQUEST_INTERVAL - last.elapsed());
-        }
-        self.last_request = Some(Instant::now());
     }
 }
 

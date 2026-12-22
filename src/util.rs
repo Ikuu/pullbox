@@ -7,6 +7,13 @@ use std::sync::OnceLock;
 
 use chrono::Locale;
 
+/// Runs work on a background thread, turning a panic into an error. The UI
+/// waits for every worker's result, so one must arrive however it ends.
+pub fn run_worker<T>(work: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("background operation stopped unexpectedly")))
+}
+
 /// Human readable byte size, e.g. `12.4 MB`.
 pub fn format_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
@@ -200,6 +207,11 @@ pub fn write_test_page(path: &Path, width: u32, height: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reports_worker_panics() {
+        assert!(run_worker::<()>(|| panic!("interrupted")).is_err());
+    }
 
     #[test]
     fn natural_ordering() {

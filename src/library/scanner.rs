@@ -36,6 +36,9 @@ pub struct ScanReport {
     /// Library folders that couldn't be read (e.g. an unmounted drive). Their
     /// comics are kept in the library until the folder is back.
     pub unavailable: Vec<PathBuf>,
+    /// Library folders that had comics and now have none. An unmounted
+    /// drive's mount point looks like this, so their comics are kept too.
+    pub emptied: Vec<PathBuf>,
 }
 
 /// A running scan. Drop the handle to stop listening; the scan itself runs to completion.
@@ -57,7 +60,7 @@ pub fn start(
             let _ = tx.send(event);
             notify();
         };
-        let result = crate::jobs::run_worker(|| {
+        let result = crate::util::run_worker(|| {
             if install_watch {
                 send(ScanEvent::Watching(LibraryWatch::new(&roots, notify.clone())));
             }
@@ -85,6 +88,7 @@ fn scan(db_path: &Path, roots: &[PathBuf], send: &(dyn Fn(ScanEvent) + Sync)) ->
     // been scanned before are new; the rest were there when it was added.
     let mut new = HashSet::new();
     let scanned_roots = db.scanned_roots()?;
+    let library_folders: HashSet<PathBuf> = db.roots()?.into_iter().map(|r| r.path).collect();
 
     for root in roots {
         if std::fs::read_dir(root).is_err() {
@@ -94,6 +98,12 @@ fn scan(db_path: &Path, roots: &[PathBuf], send: &(dyn Fn(ScanEvent) + Sync)) ->
         let seen_before = scanned_roots.iter().any(|r| root.starts_with(r));
         let mut known = db.stamps_under(root)?;
         let found = find_comics(root);
+        // Only for whole library folders: emptying a folder inside one is
+        // an ordinary change.
+        if found.comics.is_empty() && !known.is_empty() && library_folders.contains(root) {
+            report.emptied.push(root.clone());
+            continue;
+        }
         for candidate in found.comics {
             match known.remove(&candidate.path) {
                 Some(stamp) if stamp == (candidate.size, candidate.modified) => continue,
@@ -114,6 +124,9 @@ fn scan(db_path: &Path, roots: &[PathBuf], send: &(dyn Fn(ScanEvent) + Sync)) ->
         );
     }
 
+    // A library folder inside another is walked as part of that one too.
+    removed.retain(|path| !report.unavailable.iter().chain(&report.emptied).any(|root| path.starts_with(root)));
+
     // Overlapping roots can enumerate the same file more than once.
     if roots.len() > 1 {
         changed.sort_unstable_by(|a, b| a.path.cmp(&b.path));
@@ -132,9 +145,15 @@ fn scan(db_path: &Path, roots: &[PathBuf], send: &(dyn Fn(ScanEvent) + Sync)) ->
     let results: Vec<_> = changed
         .into_par_iter()
         .map(|c| {
-            let result = archive::read_summary(&c.path)
-                .map(|summary| ComicRecord::from_summary(c.path.clone(), c.size, c.modified, c.added, summary))
-                .map_err(|e| (c.path, format!("{e:#}")));
+            // The database stores paths as text. Saving one that isn't would
+            // fail the whole scan.
+            let result = if c.path.to_str().is_none() {
+                Err((c.path, "The file or folder name isn't valid UTF-8. Rename it to add it to the library.".to_owned()))
+            } else {
+                archive::read_summary(&c.path)
+                    .map(|summary| ComicRecord::from_summary(c.path.clone(), c.size, c.modified, c.added, summary))
+                    .map_err(|e| (c.path, format!("{e:#}")))
+            };
             let done = done.fetch_add(1, Ordering::Relaxed) + 1;
             if done.is_multiple_of(interval) || done == total {
                 send(ScanEvent::Progress { done, total });
@@ -152,7 +171,7 @@ fn scan(db_path: &Path, roots: &[PathBuf], send: &(dyn Fn(ScanEvent) + Sync)) ->
     }
 
     let to_tidy: Vec<PathBuf> = records.iter().filter(|r| new.contains(&r.path)).map(|r| r.path.clone()).collect();
-    let available: Vec<_> = roots.iter().filter(|r| !report.unavailable.contains(r)).cloned().collect();
+    let available: Vec<_> = roots.iter().filter(|r| !report.unavailable.contains(r) && !report.emptied.contains(r)).cloned().collect();
     db.save_scan(&records, &removed, &to_tidy, &available)?;
     report.updated = records.len();
     report.removed = removed.len();
@@ -298,6 +317,81 @@ mod tests {
         assert_eq!(report.unavailable, std::slice::from_ref(&root));
         assert_eq!(report.removed, 0);
         assert_eq!(paths, [root.join("a.cbz")]);
+    }
+
+    #[test]
+    fn keeps_comics_and_their_data_when_a_mount_point_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("library.db");
+        let outer = dir.path().join("comics");
+        let root = outer.join("mounted");
+        let comic = root.join("series/a.cbz");
+        write_comic(&outer.join("local.cbz"));
+        write_comic(&comic);
+        let db = Database::open(&db_path).unwrap();
+        // One library folder inside another: the outer one still has comics.
+        let roots = [outer.clone(), root.clone()];
+        for root in &roots {
+            db.add_root(root, crate::library::LibraryKind::Comic).unwrap();
+        }
+        scan(&db_path, &roots, &|_| {}).unwrap();
+        db.set_collects(&comic, "1-3").unwrap();
+        db.record_original_size(&comic, 500).unwrap();
+
+        // The drive is unmounted, leaving its empty mount point.
+        let elsewhere = dir.path().join("elsewhere");
+        fs::rename(&root, &elsewhere).unwrap();
+        fs::create_dir(&root).unwrap();
+        let report = scan(&db_path, &roots, &|_| {}).unwrap();
+        assert_eq!(report.emptied, std::slice::from_ref(&root));
+        assert_eq!(report.removed, 0);
+        assert_eq!(db.all_comics().unwrap().len(), 2);
+
+        // And mounted again: nothing has changed, and nothing is new.
+        fs::remove_dir(&root).unwrap();
+        fs::rename(&elsewhere, &root).unwrap();
+        let report = scan(&db_path, &roots, &|_| {}).unwrap();
+        assert!(report.emptied.is_empty());
+        assert_eq!((report.updated, report.removed, report.to_tidy), (0, 0, 0));
+        assert_eq!(db.all_collects().unwrap()[&comic], "1-3");
+        assert_eq!(db.original_sizes().unwrap()[&comic], 500);
+    }
+
+    #[test]
+    fn deleted_comics_are_still_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("library.db");
+        let root = dir.path().join("comics");
+        let series = root.join("series");
+        write_comic(&root.join("keep.cbz"));
+        write_comic(&series.join("a.cbz"));
+        write_comic(&series.join("b.cbz"));
+        Database::open(&db_path).unwrap().add_root(&root, crate::library::LibraryKind::Comic).unwrap();
+        scan_paths(&db_path, &root);
+
+        fs::remove_file(series.join("a.cbz")).unwrap();
+        assert_eq!(scan_paths(&db_path, &root).0.removed, 1);
+        // Emptying a folder inside the library folder, then refreshing it.
+        fs::remove_file(series.join("b.cbz")).unwrap();
+        let (report, paths) = scan_paths(&db_path, &series);
+        assert_eq!((report.removed, report.emptied.len()), (1, 0));
+        assert_eq!(paths, [root.join("keep.cbz")]);
+    }
+
+    // Other systems may refuse to create such a name.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_name_that_is_not_utf8_does_not_stop_the_scan() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("comics");
+        let bad = root.join(OsStr::from_bytes(b"caf\xe9.cbz"));
+        write_comic(&root.join("good.cbz"));
+        write_comic(&bad);
+        let (report, paths) = scan_paths(&dir.path().join("library.db"), &root);
+        assert_eq!(paths, [root.join("good.cbz")]);
+        assert_eq!(report.errors.len(), 1);
+        assert_eq!(report.errors[0].0, bad);
     }
 
     #[test]

@@ -1,20 +1,20 @@
 //! Minimal blocking client for the AniList GraphQL API.
 //! See <https://docs.anilist.co>.
 
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
 
+use crate::providers::http::{Http, Service, ServiceError};
+
 const URL: &str = "https://graphql.anilist.co";
-const USER_AGENT: &str = concat!("pullbox/", env!("CARGO_PKG_VERSION"));
 /// AniList normally allows 90 requests a minute, but cuts that to 30 while
-/// its API is degraded (as it has been for a while), so keep under that.
-const MIN_REQUEST_INTERVAL: Duration = Duration::from_millis(2100);
-/// Longest `Retry-After` worth waiting for; a rate limit lasts a minute.
-const MAX_RETRY_WAIT: Duration = Duration::from_secs(65);
+/// its API is degraded (as it has been for a while), so keep under that. A
+/// rate limit lasts a minute.
+static SERVICE: Service =
+    Service::new("AniList", Duration::from_millis(2100), &[429], Duration::from_secs(65), Duration::from_secs(30));
 
 const SEARCH_QUERY: &str = "query ($search: String) {
   Page(perPage: 15) {
@@ -227,84 +227,43 @@ struct SearchPage {
 }
 
 pub struct Client {
-    agent: ureq::Agent,
-    last_request: Option<Instant>,
+    http: Http,
 }
 
 impl Client {
     pub fn new() -> Self {
-        let config = ureq::Agent::config_builder()
-            .user_agent(USER_AGENT)
-            .timeout_global(Some(Duration::from_secs(30)))
-            // Error statuses are handled below, so their messages can be specific.
-            .http_status_as_error(false)
-            .build();
-        Self { agent: ureq::Agent::new_with_config(config), last_request: None }
+        Self { http: Http::new(&SERVICE) }
     }
 
     /// Searches manga by title, best matches first (as ranked by AniList).
-    pub fn search(&mut self, query: &str) -> Result<Vec<Media>> {
+    pub fn search(&self, query: &str) -> Result<Vec<Media>> {
         let data: SearchData = self.post(SEARCH_QUERY, serde_json::json!({ "search": query }))?;
         Ok(data.page.media)
     }
 
     /// A manga's names, status and cover, by its ID.
-    pub fn media_status(&mut self, id: u64) -> Result<Media> {
+    pub fn media_status(&self, id: u64) -> Result<Media> {
         let data: StatusData = self.post(STATUS_QUERY, serde_json::json!({ "id": id }))?;
         Ok(data.media)
     }
 
-    fn post<T: DeserializeOwned>(&mut self, query: &str, variables: serde_json::Value) -> Result<T> {
+    fn post<T: DeserializeOwned>(&self, query: &str, variables: serde_json::Value) -> Result<T> {
         let body = serde_json::json!({ "query": query, "variables": variables });
-        let mut retried = false;
-        loop {
-            self.throttle();
-            let mut response = self
-                .agent
-                .post(URL)
-                .header("Accept", "application/json")
-                .send_json(&body)
-                .context("could not reach AniList")?;
+        let mut response = self.http.send(|agent| agent.post(URL).header("Accept", "application/json").send_json(&body))?;
+        let status = response.status().as_u16();
 
-            let status = response.status().as_u16();
-            if status == 429 {
-                let wait = response
-                    .headers()
-                    .get("retry-after")
-                    .and_then(|v| v.to_str().ok()?.trim().parse().ok())
-                    .map(Duration::from_secs);
-                match wait {
-                    Some(wait) if !retried && wait <= MAX_RETRY_WAIT => {
-                        thread::sleep(wait);
-                        retried = true;
-                        continue;
-                    }
-                    _ => bail!("AniList rate limit exceeded; try again in a minute"),
-                }
+        // GraphQL errors come with a JSON body explaining them, whatever the status.
+        let parsed: Option<Response<T>> = response.body_mut().read_json().ok();
+        let message = parsed.as_ref().and_then(|r| r.errors.first()).map(|e| e.message.clone());
+        match (status, parsed, message) {
+            (200, Some(Response { data: Some(data), .. }), _) => Ok(data),
+            (_, _, Some(message)) => bail!("AniList error: {message}"),
+            (500.., _, None) => {
+                Err(ServiceError::Unavailable(format!("AniList is unavailable (HTTP {status}); try again later")).into())
             }
-
-            // GraphQL errors come with a JSON body explaining them, whatever the status.
-            let parsed: Option<Response<T>> = response.body_mut().read_json().ok();
-            let message = parsed.as_ref().and_then(|r| r.errors.first()).map(|e| e.message.clone());
-            return match (status, parsed, message) {
-                (200, Some(Response { data: Some(data), .. }), _) => Ok(data),
-                (_, _, Some(message)) => bail!("AniList error: {message}"),
-                (500.., _, None) => bail!("AniList is unavailable (HTTP {status}); try again later"),
-                (200, _, None) => bail!("unexpected response from AniList"),
-                (_, _, None) => bail!("AniList returned HTTP {status}"),
-            };
+            (200, _, None) => bail!("unexpected response from AniList"),
+            (_, _, None) => bail!("AniList returned HTTP {status}"),
         }
-    }
-
-    /// Sleeps so requests are at least `MIN_REQUEST_INTERVAL` apart.
-    fn throttle(&mut self) {
-        if let Some(last) = self.last_request {
-            let elapsed = last.elapsed();
-            if elapsed < MIN_REQUEST_INTERVAL {
-                thread::sleep(MIN_REQUEST_INTERVAL - elapsed);
-            }
-        }
-        self.last_request = Some(Instant::now());
     }
 }
 

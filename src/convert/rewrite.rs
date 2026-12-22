@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
-use crate::archive::{is_comicinfo_entry, is_junk_entry, sorted_pages};
+use crate::archive::{entry_names, is_comicinfo_entry, is_junk_entry, sorted_pages};
 use crate::comicinfo::{self, ComicInfo};
 use crate::util::natural_cmp;
 
@@ -28,7 +28,7 @@ pub struct Rewrite {
 /// count are kept in step.
 pub(super) fn write(path: &Path, rewrite: &Rewrite, out: &mut File) -> Result<()> {
     let mut archive = ZipArchive::new(BufReader::new(File::open(path)?)).context("not a valid zip archive")?;
-    let names: Vec<String> = archive.file_names().map(str::to_owned).collect();
+    let names = entry_names(&archive)?;
     let pages = sorted_pages(names.iter().map(String::as_str));
     let position: HashMap<&str, usize> = pages.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
 
@@ -69,9 +69,9 @@ pub(super) fn write(path: &Path, rewrite: &Rewrite, out: &mut File) -> Result<()
     }
 
     if let Some(name) = names.iter().find(|n| is_comicinfo_entry(n)) {
-        let mut xml = String::new();
-        archive.by_name(name)?.read_to_string(&mut xml)?;
-        match ComicInfo::parse(&xml) {
+        let mut xml = Vec::new();
+        archive.by_name(name)?.read_to_end(&mut xml)?;
+        match comicinfo::decode(&xml).and_then(|xml| ComicInfo::parse(&xml)) {
             Ok(mut info) => {
                 info.remap_pages(&kept);
                 let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
@@ -125,7 +125,7 @@ mod tests {
                 let mut entry = zip.by_index(i).unwrap();
                 let mut text = String::new();
                 entry.read_to_string(&mut text).unwrap();
-                (entry.name().to_owned(), text)
+                (entry.name().unwrap().into_owned(), text)
             })
             .collect()
     }

@@ -11,13 +11,14 @@ use std::sync::mpsc::{Receiver, channel};
 
 use anyhow::{Result, bail};
 
-use super::{Database, metron_check};
+use super::Database;
 use super::pull_list::{
     Follow, MANGAUPDATES, MangaChapter, MangaSeries, MetronSeries, SUWAYOMI, SeriesKey, comicvine_issue_id, format_chapter,
 };
 use crate::anilist::{self, MangaLookup};
 use crate::comicvine::{Client, normalize_name};
-use crate::util::now_secs;
+use crate::providers::http::stops_lookups;
+use crate::util::{now_secs, run_worker};
 use crate::{archive, mangaupdates, metron, suwayomi};
 
 /// The accounts and settings a check can use.
@@ -82,19 +83,41 @@ pub fn spawn(db_path: PathBuf, logins: Logins, targets: Vec<Target>, notify: imp
             let _ = tx.send(event);
             notify();
         };
-        let error = crate::jobs::run_worker(|| run(&db_path, &logins, &targets, &stopped, &send)).err();
+        let error = run_worker(|| run(&db_path, Sources::new(&logins), &logins.ignored_publishers, &targets, &stopped, &send)).err();
         send(CheckEvent::Finished { error: error.map(|e| format!("{e:#}")) });
     });
     CheckHandle { events, stop }
 }
 
-fn run(db_path: &Path, logins: &Logins, targets: &[Target], stop: &AtomicBool, send: &dyn Fn(CheckEvent)) -> Result<()> {
+/// Where comics and manga are checked. Each is dropped for the rest of a
+/// check once it stops working.
+struct Sources {
+    comicvine: Option<Client>,
+    metron: Option<metron::Client>,
+    manga: MangaSources,
+}
+
+impl Sources {
+    fn new(logins: &Logins) -> Self {
+        Self {
+            comicvine: (!logins.comicvine_key.is_empty()).then(|| Client::new(logins.comicvine_key.clone())),
+            metron: logins.metron.as_ref().map(|(user, password)| metron::Client::new(user, password)),
+            manga: MangaSources::new(logins.suwayomi.clone()),
+        }
+    }
+}
+
+fn run(
+    db_path: &Path,
+    mut sources: Sources,
+    ignored_publishers: &[String],
+    targets: &[Target],
+    stop: &AtomicBool,
+    send: &dyn Fn(CheckEvent),
+) -> Result<()> {
     let mut db = Database::open(db_path)?;
-    let mut comicvine = (!logins.comicvine_key.is_empty()).then(|| Client::new(logins.comicvine_key.clone()));
     // Why ComicVine was given up on part way, if it was.
     let mut comicvine_stopped: Option<String> = None;
-    let mut metron = logins.metron.as_ref().map(|(user, password)| metron::Client::new(user, password));
-    let mut manga = MangaSources::new(logins.suwayomi.clone());
     // Two followed series can turn out to be the same ComicVine series.
     let mut fetched = HashSet::new();
 
@@ -105,13 +128,13 @@ fn run(db_path: &Path, logins: &Logins, targets: &[Target], stop: &AtomicBool, s
         let key = &target.follow.key;
         send(CheckEvent::Progress { done: i, total: targets.len(), current: key.label() });
         if target.manga {
-            if let Err(e) = check_manga(&mut manga, &mut db, target, send) {
+            if let Err(e) = check_manga(&mut sources.manga, &mut db, target, send) {
                 send(CheckEvent::Failed { key: key.clone(), error: format!("{e:#}") });
             }
             continue;
         }
 
-        let Some(client) = comicvine.as_mut() else {
+        let Some(client) = &sources.comicvine else {
             let error = comicvine_stopped.clone().unwrap_or_else(|| "needs a ComicVine API key (Settings)".to_owned());
             send(CheckEvent::Failed { key: key.clone(), error });
             continue;
@@ -120,7 +143,7 @@ fn run(db_path: &Path, logins: &Logins, targets: &[Target], stop: &AtomicBool, s
             let volume = match target.follow.cv_volume {
                 Some(id) => id,
                 None => {
-                    let (id, name) = find_volume(client, target, &logins.ignored_publishers)?;
+                    let (id, name) = find_volume(client, target, ignored_publishers)?;
                     db.set_follow_volume(key, id, &name)?;
                     id
                 }
@@ -131,21 +154,20 @@ fn run(db_path: &Path, logins: &Logins, targets: &[Target], stop: &AtomicBool, s
             }
             Ok(volume)
         })();
-        if let (Ok(volume), Some(client)) = (&result, metron.as_mut())
+        if let (Ok(volume), Some(client)) = (&result, &sources.metron)
             && let Err(e) = check_metron(client, &mut db, &target.follow, *volume)
         {
-            let error = format!("{e:#}");
-            let stopped = metron_check::stops_lookups(&error);
+            let stopped = stops_lookups(&e);
             if stopped {
-                metron = None;
+                sources.metron = None;
             }
-            send(CheckEvent::SourceFailed { source: "Metron", error, stopped });
+            send(CheckEvent::SourceFailed { source: "Metron", error: format!("{e:#}"), stopped });
         }
         if let Err(e) = result {
             let error = format!("{e:#}");
             // No point trying the other comics; manga carry on.
-            if ["rate limit", "API key", "could not reach"].iter().any(|s| error.contains(s)) {
-                comicvine = None;
+            if stops_lookups(&e) {
+                sources.comicvine = None;
                 comicvine_stopped = Some(error.clone());
             }
             send(CheckEvent::Failed { key: key.clone(), error });
@@ -158,8 +180,7 @@ fn run(db_path: &Path, logins: &Logins, targets: &[Target], stop: &AtomicBool, s
     }
 }
 
-/// Where manga are checked. Each is dropped for the rest of a check once
-/// it stops working.
+/// Where manga are checked.
 struct MangaSources {
     mangaupdates: Option<mangaupdates::Client>,
     anilist: Option<anilist::Client>,
@@ -196,9 +217,9 @@ fn check_manga(sources: &mut MangaSources, db: &mut Database, target: &Target, s
     let mut info = target.follow.manga.clone();
     let mut found = Vec::new();
     let mut last_error = None;
-    let mut failed = |source: &'static str, error: anyhow::Error, stops: &[&str]| -> bool {
+    let mut failed = |source: &'static str, error: anyhow::Error| -> bool {
+        let stopped = stops_lookups(&error);
         let error = format!("{error:#}");
-        let stopped = stops.iter().any(|s| error.contains(s));
         last_error = Some(error.clone());
         send(CheckEvent::SourceFailed { source, error, stopped });
         stopped
@@ -213,7 +234,7 @@ fn check_manga(sources: &mut MangaSources, db: &mut Database, target: &Target, s
         info.mangaupdates = info.mangaupdates.filter(|&id| id != 0);
     }
     if (weekly || info.mangaupdates.is_none())
-        && let Some(client) = sources.anilist.as_mut()
+        && let Some(client) = sources.anilist.as_ref()
     {
         match anilist_media(client, key, &mut info) {
             Ok(titles) => {
@@ -225,19 +246,19 @@ fn check_manga(sources: &mut MangaSources, db: &mut Database, target: &Target, s
                 }
             }
             Err(e) => {
-                if failed("AniList", e, &["rate limit", "could not reach", "unavailable"]) {
+                if failed("AniList", e) {
                     sources.anilist = None;
                 }
             }
         }
     }
 
-    if let Some(client) = sources.mangaupdates.as_mut() {
+    if let Some(client) = sources.mangaupdates.as_ref() {
         match mangaupdates_chapters(client, db, key, &names, &mut info) {
             Ok(true) => found.push("MangaUpdates"),
             Ok(false) => {}
             Err(e) => {
-                if failed("MangaUpdates", e, &["rate limit", "could not reach"]) {
+                if failed("MangaUpdates", e) {
                     sources.mangaupdates = None;
                 }
             }
@@ -253,7 +274,7 @@ fn check_manga(sources: &mut MangaSources, db: &mut Database, target: &Target, s
             }
             Ok(None) => {}
             Err(e) => {
-                if failed("Suwayomi", e, &["username and password", "could not reach", "address", "HTTP"]) {
+                if failed("Suwayomi", e) {
                     sources.suwayomi = None;
                 }
             }
@@ -280,7 +301,7 @@ fn check_manga(sources: &mut MangaSources, db: &mut Database, target: &Target, s
 /// it is there first, by one of `names`, if that isn't known. False if
 /// MangaUpdates hasn't got it.
 fn mangaupdates_chapters(
-    client: &mut mangaupdates::Client,
+    client: &mangaupdates::Client,
     db: &mut Database,
     key: &SeriesKey,
     names: &[String],
@@ -362,7 +383,7 @@ fn suwayomi_chapters(suwayomi: &mut Suwayomi, db: &mut Database, key: &SeriesKey
 
 /// Looks up a manga's status (and a cover) on AniList, finding which entry
 /// it is first if that isn't known. Returns the other names it goes by.
-fn anilist_media(client: &mut anilist::Client, key: &SeriesKey, info: &mut MangaSeries) -> Result<Vec<String>> {
+fn anilist_media(client: &anilist::Client, key: &SeriesKey, info: &mut MangaSeries) -> Result<Vec<String>> {
     let media = match info.anilist {
         Some(id) if id != 0 => Some(client.media_status(id)?),
         _ => {
@@ -403,7 +424,7 @@ const METRON_DETAILS_PER_SERIES: usize = 4;
 /// Metron series it is (matched by its ComicVine ID), its status (weekly),
 /// and its recent and announced issues, with the order cutoffs and prices
 /// of those announced.
-fn check_metron(client: &mut metron::Client, db: &mut Database, follow: &Follow, cv_volume: u64) -> Result<()> {
+fn check_metron(client: &metron::Client, db: &mut Database, follow: &Follow, cv_volume: u64) -> Result<()> {
     let now = now_secs();
     let mut info = follow.metron.clone();
     if info.checked.is_none_or(|checked| now - checked > METRON_STATUS_REFRESH_SECS) {
@@ -433,7 +454,7 @@ fn check_metron(client: &mut metron::Client, db: &mut Database, follow: &Follow,
 /// if Metron's record hasn't changed since, or else fetched. An issue keeps
 /// its `modified` only once its details are in, so any left for the next
 /// check are fetched then.
-fn add_metron_details(client: &mut metron::Client, issues: &mut [metron::Issue], stored: &[metron::Issue]) -> Result<()> {
+fn add_metron_details(client: &metron::Client, issues: &mut [metron::Issue], stored: &[metron::Issue]) -> Result<()> {
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
     let mut fetched = 0;
     for issue in issues.iter_mut() {
@@ -458,7 +479,7 @@ fn add_metron_details(client: &mut metron::Client, issues: &mut [metron::Issue],
                 issue.foc_date = detail.foc_date.clone();
                 issue.price = detail.price_label();
             }
-            Err(e) if metron_check::stops_lookups(&format!("{e:#}")) => return Err(e),
+            Err(e) if stops_lookups(&e) => return Err(e),
             Err(e) => {
                 eprintln!("Couldn't fetch Metron issue {}: {e:#}", issue.id);
                 issue.modified.clear();
@@ -471,7 +492,7 @@ fn add_metron_details(client: &mut metron::Client, issues: &mut [metron::Issue],
 /// Which ComicVine series a followed series is: the one a tagged comic in
 /// it was matched to, or else the newest with its name that started by the
 /// newest comic in the library.
-fn find_volume(client: &mut Client, target: &Target, ignored: &[String]) -> Result<(u64, String)> {
+fn find_volume(client: &Client, target: &Target, ignored: &[String]) -> Result<(u64, String)> {
     for path in target.comics.iter().take(3) {
         let Ok(info) = archive::read_comic_info(path) else { continue };
         if let Some(issue) = comicvine_issue_id(info.get("Notes"), info.get("Web")) {
@@ -496,5 +517,84 @@ fn find_volume(client: &mut Client, target: &Target, ignored: &[String]) -> Resu
             Ok((newest.id, newest.name.clone()))
         }
         many => bail!("{} ComicVine series have this name. Look up one of its comics there first", many.len()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+    use crate::providers::http::test_server::{Server, serve};
+
+    fn found(results: &str) -> (u16, String) {
+        (200, format!(r#"{{"status_code": 1, "error": "OK", "results": {results}}}"#))
+    }
+
+    /// Checks comics whose ComicVine series are known, giving which failed
+    /// and how the check ended.
+    fn check(server: &Server, db_path: &Path, volumes: &[u64], stop: bool) -> (Vec<String>, Result<()>) {
+        let db = Database::open(db_path).unwrap();
+        for volume in volumes {
+            let key = SeriesKey { series: format!("Series {volume}") };
+            db.follow(&key).unwrap();
+            db.set_follow_volume(&key, *volume, "").unwrap();
+        }
+        let targets: Vec<Target> = db
+            .follows()
+            .unwrap()
+            .into_iter()
+            .map(|follow| Target { follow, comics: Vec::new(), newest_year: None, manga: false })
+            .collect();
+        let sources = Sources {
+            comicvine: Some(Client::for_test(&server.url)),
+            metron: None,
+            manga: MangaSources { mangaupdates: None, anilist: None, suwayomi: None },
+        };
+        let failed = RefCell::new(Vec::new());
+        let result = run(db_path, sources, &[], &targets, &AtomicBool::new(stop), &|event| {
+            if let CheckEvent::Failed { key, .. } = event {
+                failed.borrow_mut().push(key.series);
+            }
+        });
+        (failed.into_inner(), result)
+    }
+
+    #[test]
+    fn one_series_failing_leaves_the_others_to_be_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("library.db");
+        // Its message mentions a rate limit, but isn't about one.
+        let server = serve(|path| {
+            if path.contains("volume%3A1&") || path.contains("volume:1&") {
+                (200, r#"{"status_code": 101, "error": "no rate limit here", "results": null}"#.into())
+            } else {
+                found(r#"[{"id": 5, "issue_number": "3"}]"#)
+            }
+        });
+        let (failed, result) = check(&server, &db_path, &[1, 2], false);
+        assert_eq!(failed, ["Series 1"]);
+        result.unwrap();
+        let issues = Database::open(&db_path).unwrap().pull_issues().unwrap();
+        assert_eq!(issues[&2][0].issue_number, "3");
+        assert!(!issues.contains_key(&1));
+    }
+
+    #[test]
+    fn a_wrong_key_stops_asking_comicvine() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = serve(|_| (401, String::new()));
+        let (failed, result) = check(&server, &dir.path().join("library.db"), &[1, 2, 3], false);
+        assert_eq!(failed.len(), 3, "each is reported");
+        assert_eq!(server.requests().len(), 1, "but only the first was tried");
+        assert!(result.unwrap_err().to_string().contains("invalid ComicVine API key"));
+    }
+
+    #[test]
+    fn a_stopped_check_asks_for_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = serve(|_| found("[]"));
+        let (failed, result) = check(&server, &dir.path().join("library.db"), &[1], true);
+        assert!(failed.is_empty() && result.is_ok() && server.requests().is_empty());
     }
 }

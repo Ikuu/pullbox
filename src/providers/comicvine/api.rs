@@ -1,18 +1,18 @@
 //! Minimal blocking client for the ComicVine REST API.
 //! See <https://comicvine.gamespot.com/api/documentation>.
 
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
+use crate::providers::http::{Http, Service, ServiceError};
+
 const BASE_URL: &str = "https://comicvine.gamespot.com/api";
-/// ComicVine rejects requests without a descriptive User-Agent.
-const USER_AGENT: &str = concat!("pullbox/", env!("CARGO_PKG_VERSION"));
 /// ComicVine throttles clients making more than about one request per second.
-const MIN_REQUEST_INTERVAL: Duration = Duration::from_millis(1100);
+static SERVICE: Service =
+    Service::new("ComicVine", Duration::from_millis(1100), &[420, 429], Duration::from_secs(60), Duration::from_secs(30));
 
 const VOLUME_FIELDS: &str = "id,name,start_year,publisher,count_of_issues,image";
 const ISSUE_LIST_FIELDS: &str = "id";
@@ -150,20 +150,20 @@ struct Envelope<T> {
 }
 
 pub struct Client {
-    agent: ureq::Agent,
+    http: Http,
+    base_url: String,
     api_key: String,
-    last_request: Option<Instant>,
 }
 
 impl Client {
     pub fn new(api_key: String) -> Self {
-        let config = ureq::Agent::config_builder()
-            .user_agent(USER_AGENT)
-            .timeout_global(Some(Duration::from_secs(30)))
-            // Error statuses are handled below, so their messages can be specific.
-            .http_status_as_error(false)
-            .build();
-        Self { agent: ureq::Agent::new_with_config(config), api_key, last_request: None }
+        Self { http: Http::new(&SERVICE), base_url: BASE_URL.to_owned(), api_key }
+    }
+
+    /// Asks a server on this machine instead.
+    #[cfg(test)]
+    pub fn for_test(base_url: &str) -> Self {
+        Self { http: Http::new(&crate::providers::http::test_server::SERVICE), base_url: base_url.to_owned(), api_key: "key".into() }
     }
 
     /// Searches series by name, best matches first (as ranked by ComicVine).
@@ -171,7 +171,7 @@ impl Client {
     /// Asks for the largest page ComicVine allows: long-running names have
     /// dozens of same-named series, ranked in no useful order by date, so a
     /// smaller page can miss the current run (`Batman` (2025) ranks 42nd).
-    pub fn search_volumes(&mut self, query: &str) -> Result<Vec<Volume>> {
+    pub fn search_volumes(&self, query: &str) -> Result<Vec<Volume>> {
         self.get(
             "/search/",
             &[
@@ -184,7 +184,7 @@ impl Client {
     }
 
     /// Finds an issue by number within a volume and returns its full details.
-    pub fn find_issue(&mut self, volume_id: u64, issue_number: &str) -> Result<Option<Issue>> {
+    pub fn find_issue(&self, volume_id: u64, issue_number: &str) -> Result<Option<Issue>> {
         let filter = format!("volume:{volume_id},issue_number:{issue_number}");
         let found: Vec<IssueSummary> =
             self.get("/issues/", &[("filter", &filter), ("field_list", ISSUE_LIST_FIELDS)])?;
@@ -194,19 +194,19 @@ impl Client {
         }
     }
 
-    pub fn issue(&mut self, id: u64) -> Result<Issue> {
+    pub fn issue(&self, id: u64) -> Result<Issue> {
         self.get(&format!("/issue/4000-{id}/"), &[("field_list", ISSUE_DETAIL_FIELDS)])
     }
 
     /// The series an issue belongs to.
-    pub fn issue_volume(&mut self, issue_id: u64) -> Result<VolumeRef> {
+    pub fn issue_volume(&self, issue_id: u64) -> Result<VolumeRef> {
         let found: IssueVolume = self.get(&format!("/issue/4000-{issue_id}/"), &[("field_list", "volume")])?;
         Ok(found.volume)
     }
 
     /// A series' newest issues, newest first: up to 100, which covers
     /// years of a monthly series.
-    pub fn latest_issues(&mut self, volume_id: u64) -> Result<Vec<ListedIssue>> {
+    pub fn latest_issues(&self, volume_id: u64) -> Result<Vec<ListedIssue>> {
         let filter = format!("volume:{volume_id}");
         self.get(
             "/issues/",
@@ -219,23 +219,14 @@ impl Client {
         )
     }
 
-    fn get<T: DeserializeOwned>(&mut self, path: &str, params: &[(&str, &str)]) -> Result<T> {
-        self.throttle();
-
-        let mut request = self
-            .agent
-            .get(format!("{BASE_URL}{path}"))
-            .query("api_key", &self.api_key)
-            .query("format", "json");
-        for (key, value) in params {
-            request = request.query(*key, *value);
-        }
-
-        let mut response = request.call().context("could not reach ComicVine")?;
+    fn get<T: DeserializeOwned>(&self, path: &str, params: &[(&str, &str)]) -> Result<T> {
+        let mut response = self.http.send(|agent| {
+            let request = agent.get(format!("{}{path}", self.base_url)).query("api_key", &self.api_key).query("format", "json");
+            params.iter().fold(request, |request, (key, value)| request.query(*key, *value)).call()
+        })?;
         match response.status().as_u16() {
             200 => {}
-            401 => bail!("invalid ComicVine API key"),
-            420 | 429 => bail!("ComicVine rate limit exceeded; try again later"),
+            401 => return Err(invalid_key()),
             status => bail!("ComicVine returned HTTP {status}"),
         }
         let envelope: Envelope<T> = response
@@ -245,22 +236,15 @@ impl Client {
 
         match envelope.status_code {
             1 => envelope.results.context("ComicVine returned no results"),
-            100 => bail!("invalid ComicVine API key"),
-            107 => bail!("ComicVine rate limit exceeded; try again later"),
+            100 => Err(invalid_key()),
+            107 => Err(ServiceError::RateLimited { service: "ComicVine" }.into()),
             _ => bail!("ComicVine error: {}", envelope.error),
         }
     }
+}
 
-    /// Sleeps so requests are at least `MIN_REQUEST_INTERVAL` apart.
-    fn throttle(&mut self) {
-        if let Some(last) = self.last_request {
-            let elapsed = last.elapsed();
-            if elapsed < MIN_REQUEST_INTERVAL {
-                thread::sleep(MIN_REQUEST_INTERVAL - elapsed);
-            }
-        }
-        self.last_request = Some(Instant::now());
-    }
+fn invalid_key() -> anyhow::Error {
+    ServiceError::Login("invalid ComicVine API key".to_owned()).into()
 }
 
 #[cfg(test)]

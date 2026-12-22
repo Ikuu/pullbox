@@ -42,10 +42,14 @@ pub struct Thumbnails {
 }
 
 impl Thumbnails {
-    pub fn new(ctx: &egui::Context) -> Self {
-        let cache_dir = crate::util::project_dirs()
+    /// Where thumbnails are normally kept (e.g. `~/.cache/pullbox/thumbnails`).
+    pub fn default_dir() -> PathBuf {
+        crate::util::project_dirs()
             .map(|dirs| dirs.cache_dir().join("thumbnails"))
-            .unwrap_or_else(|| std::env::temp_dir().join("pullbox-thumbnails"));
+            .unwrap_or_else(|| std::env::temp_dir().join("pullbox-thumbnails"))
+    }
+
+    pub fn new(cache_dir: PathBuf, ctx: &egui::Context) -> Self {
         let requests = Arc::new(RequestStack::default());
         let (tx, results) = channel();
 
@@ -177,7 +181,7 @@ impl Worker {
     fn run(self) {
         loop {
             let key = self.requests.pop();
-            let image = match generate::load_or_generate(&key, &self.cache_dir) {
+            let image = match crate::util::run_worker(|| generate::load_or_generate(&key, &self.cache_dir)) {
                 Ok(rgba) => {
                     let size = [rgba.width() as usize, rgba.height() as usize];
                     Some(egui::ColorImage::from_rgba_unmultiplied(size, &rgba))

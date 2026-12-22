@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use egui::{RichText, Ui};
 
-use super::comicvine_dialog::{FieldValues, ScrapeOutcome};
+use super::lookup_dialog::{FieldValues, Frame, LookupDialog, Progress, Row, Sizes, match_preview};
 use super::widgets;
 use crate::anilist::{self, Event, MangaLookup, Media, Request, Session};
 use crate::comicvine::normalize_name;
@@ -68,14 +68,7 @@ impl Item {
 pub struct AniListDialog {
     session: Session,
     items: Vec<Item>,
-    selected: usize,
-    /// Text of the button that applies the matches.
-    apply_label: &'static str,
-    /// A step of Tidy Up, which can be skipped.
-    tidy: bool,
-    /// Height of the last match preview shown, measured so the results can
-    /// take the rest.
-    preview_height: Option<f32>,
+    frame: Frame,
 }
 
 /// Fields shown in the match preview, with their labels.
@@ -90,52 +83,6 @@ const PREVIEW_FIELDS: [(&str, &str); 9] = [
     ("Genre", "Genre"),
     ("Tags", "Tags"),
 ];
-const SUMMARY_PREVIEW_CHARS: usize = 600;
-
-/// Sizes derived from the window, so the dialog always fits on screen.
-#[derive(Clone, Copy)]
-struct Sizes {
-    width: f32,
-    /// Height available between the header and footer.
-    body_height: f32,
-}
-
-impl Sizes {
-    /// Room for the title, separators and footer buttons.
-    const CHROME_HEIGHT: f32 = 150.0;
-    /// Tall enough for a match preview and a page of results; any taller and
-    /// the results list just grows.
-    const MAX_BODY_HEIGHT: f32 = 640.0;
-
-    fn for_screen(screen: egui::Rect) -> Self {
-        Self {
-            width: (screen.width() - 60.0).clamp(500.0, 1000.0),
-            body_height: (screen.height() - Self::CHROME_HEIGHT).clamp(200.0, Self::MAX_BODY_HEIGHT),
-        }
-    }
-
-    fn for_area(size: egui::Vec2) -> Self {
-        Self { width: size.x, body_height: (size.y - Self::CHROME_HEIGHT).max(200.0) }
-    }
-
-    fn list_width(self) -> f32 {
-        (self.width * 0.34).min(340.0)
-    }
-
-    /// The separator between the results and the match preview, with slack
-    /// so the details don't need to scroll.
-    const SEPARATOR_HEIGHT: f32 = 20.0;
-
-    /// The results get whatever the rows above them (`above`) and the match
-    /// preview leave.
-    fn results_height(self, above: f32, preview: f32) -> f32 {
-        (self.body_height - above - preview - Self::SEPARATOR_HEIGHT).max(150.0)
-    }
-
-    fn cover_height(self) -> f32 {
-        (self.body_height * 0.45).min(260.0)
-    }
-}
 
 impl AniListDialog {
     pub fn new(targets: Vec<Target>, apply_label: &'static str, ctx: &egui::Context) -> Self {
@@ -165,66 +112,28 @@ impl AniListDialog {
             })
             .collect();
 
-        Self { session, items, selected: 0, apply_label, tidy: false, preview_height: None }
+        Self { session, items, frame: Frame::new(apply_label) }
     }
 
-    /// Makes it a step of Tidy Up: it can be skipped, and Cancel stops tidying.
-    pub fn in_tidy_up(mut self) -> Self {
-        self.tidy = true;
-        self
-    }
-
-    pub fn show(&mut self, ctx: &egui::Context) -> Option<ScrapeOutcome> {
-        let sizes = Sizes::for_screen(ctx.content_rect());
-        let modal = egui::Modal::new(egui::Id::new("anilist_dialog")).show(ctx, |ui| {
-            ui.set_width(sizes.width);
-            self.layout(ui, sizes)
-        });
-
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            return Some(ScrapeOutcome::Cancel);
-        }
-        modal.inner
-    }
-
-    /// The dialog's contents, filling `size` of Tidy Up's window.
-    pub fn contents(&mut self, ui: &mut Ui, size: egui::Vec2) -> Option<ScrapeOutcome> {
-        self.layout(ui, Sizes::for_area(size))
-    }
-
-    fn layout(&mut self, ui: &mut Ui, sizes: Sizes) -> Option<ScrapeOutcome> {
-        self.receive_events();
-        ui.horizontal(|ui| {
-            ui.heading("AniList");
-            ui.label(RichText::new(self.progress_text()).weak());
-            if self.items.iter().any(|i| matches!(i.status, Status::Searching)) {
-                ui.spinner();
+    /// Uses `media` for the item at `index`, and for the other files
+    /// searched for under the same name that have no match yet.
+    fn pick(&mut self, index: usize, media: &Media) {
+        let key = normalize_name(&self.items[index].query);
+        for (i, item) in self.items.iter_mut().enumerate() {
+            if i == index || (!item.is_matched() && normalize_name(&item.query) == key) {
+                item.status = Status::Matched(Box::new(media.clone()));
+                item.apply = true;
             }
-        });
-        ui.separator();
-        ui.horizontal_top(|ui| {
-            ui.set_max_height(sizes.body_height);
-            ui.vertical(|ui| {
-                ui.set_width(sizes.list_width());
-                self.item_list(ui, sizes);
-            });
-            ui.separator();
-            // An explicit vertical layout: a scroll area inherits the
-            // surrounding (horizontal) layout otherwise.
-            let details_width = ui.available_width();
-            egui::ScrollArea::vertical()
-                .id_salt("anilist_details")
-                .max_height(sizes.body_height)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.vertical(|ui| {
-                        ui.set_width(details_width);
-                        self.item_details(ui, sizes);
-                    });
-                });
-        });
-        ui.separator();
-        self.footer(ui)
+        }
+    }
+
+}
+
+impl LookupDialog for AniListDialog {
+    const SOURCE: &'static str = "AniList";
+
+    fn frame(&mut self) -> &mut Frame {
+        &mut self.frame
     }
 
     fn receive_events(&mut self) {
@@ -256,58 +165,15 @@ impl AniListDialog {
         }
     }
 
-    /// Uses `media` for the item at `index`, and for the other files
-    /// searched for under the same name that have no match yet.
-    fn pick(&mut self, index: usize, media: &Media) {
-        let key = normalize_name(&self.items[index].query);
-        for (i, item) in self.items.iter_mut().enumerate() {
-            if i == index || (!item.is_matched() && normalize_name(&item.query) == key) {
-                item.status = Status::Matched(Box::new(media.clone()));
-                item.apply = true;
-            }
-        }
-    }
-
-    fn progress_text(&self) -> String {
-        let pending = self.items.iter().filter(|i| matches!(i.status, Status::Searching)).count();
-        let matched = self.items.iter().filter(|i| i.is_matched()).count();
-        let mut text = format!("{matched} of {} matched", self.items.len());
-        if pending > 0 {
-            text += &format!(", {pending} searching…");
-        }
-        text
-    }
-
-    fn item_list(&mut self, ui: &mut Ui, sizes: Sizes) {
-        egui::ScrollArea::vertical()
-            .id_salt("anilist_items")
-            .max_height(sizes.body_height)
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                for (index, item) in self.items.iter_mut().enumerate() {
-                    ui.horizontal(|ui| {
-                        ui.add_enabled(item.is_matched(), egui::Checkbox::without_text(&mut item.apply))
-                            .on_hover_text("Apply this match");
-                        ui.vertical(|ui| {
-                            let label = ui.add(widgets::selectable(self.selected == index, &item.file_name));
-                            if label.clicked() {
-                                self.selected = index;
-                            }
-                            match status_line(item) {
-                                Some(text) => {
-                                    ui.label(text);
-                                }
-                                None => widgets::loading_small(ui, "Searching…"),
-                            }
-                        });
-                    });
-                    ui.add_space(2.0);
-                }
-            });
+    fn rows(&mut self) -> Vec<Row<'_>> {
+        self.items
+            .iter_mut()
+            .map(|item| Row { progress: progress(item), file_name: &item.file_name, apply: &mut item.apply })
+            .collect()
     }
 
     fn item_details(&mut self, ui: &mut Ui, sizes: Sizes) {
-        let target = self.selected;
+        let target = self.frame.selected;
         let Some(item) = self.items.get_mut(target) else { return };
         let top = ui.cursor().top();
 
@@ -335,11 +201,10 @@ impl AniListDialog {
         ui.add_space(4.0);
         ui.label(RichText::new("Series found — hover for a cover, click to use:").small().weak());
         let above = ui.cursor().top() - top;
-        let preview_height = self.preview_height.unwrap_or(sizes.cover_height());
         let mut picked = None;
         egui::ScrollArea::vertical()
             .id_salt("anilist_results")
-            .max_height(sizes.results_height(above, preview_height))
+            .max_height(sizes.results_height(above, self.frame.preview_height(sizes)))
             // A fixed height, so the preview below doesn't jump as results change.
             .auto_shrink(false)
             .show(ui, |ui| {
@@ -372,7 +237,7 @@ impl AniListDialog {
             Status::Searching => widgets::loading(ui, "Finding a match…"),
             Status::Matched(media) => {
                 let values = item.values().unwrap_or_default();
-                match_preview(ui, media, &values, sizes.cover_height());
+                match_preview(ui, Self::SOURCE, media.cover_url(), &media.site_url, &PREVIEW_FIELDS, &values, sizes.cover_height());
             }
             Status::NoMatch if item.query.trim().is_empty() => {
                 ui.label("Enter the series name above and search.");
@@ -385,41 +250,12 @@ impl AniListDialog {
             }
         }
 
-        // Other states keep the preview's space, so the dialog doesn't resize
-        // as a match loads.
-        if matches!(item.status, Status::Matched(_)) {
-            widgets::remember_height(ui, &mut self.preview_height, preview_top);
-        } else {
-            widgets::pad_to_height(ui, preview_top, preview_height);
-        }
+        let matched = item.is_matched();
+        self.frame.settle_preview(ui, preview_top, matched, sizes);
 
         if let Some(media) = picked {
             self.pick(target, &media);
         }
-    }
-
-    fn footer(&mut self, ui: &mut Ui) -> Option<ScrapeOutcome> {
-        let mut outcome = None;
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Only fields AniList has values for are changed.").small().weak());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let count = self.items.iter().filter(|i| i.apply && i.is_matched()).count();
-                let apply = egui::Button::new(match count {
-                    1 => self.apply_label.to_owned(),
-                    _ => format!("{} ({count} comics)", self.apply_label),
-                });
-                if ui.add_enabled(count > 0, apply).clicked() {
-                    outcome = Some(ScrapeOutcome::Apply(self.to_apply()));
-                }
-                if self.tidy && ui.button("Skip").on_hover_text("Go on to the next step without changing these comics").clicked() {
-                    outcome = Some(ScrapeOutcome::Skip);
-                }
-                if ui.button(if self.tidy { "Stop Tidying" } else { "Cancel" }).clicked() {
-                    outcome = Some(ScrapeOutcome::Cancel);
-                }
-            });
-        });
-        outcome
     }
 
     fn to_apply(&self) -> Vec<(PathBuf, FieldValues)> {
@@ -431,24 +267,22 @@ impl AniListDialog {
     }
 }
 
-/// `None` while searching, which shows a spinner instead.
-fn status_line(item: &Item) -> Option<RichText> {
-    let text = match &item.status {
-        Status::Searching => return None,
+fn progress(item: &Item) -> Progress {
+    match &item.status {
+        Status::Searching => Progress::Searching,
         Status::Matched(media) => {
-            let mut text = format!("✔ {}", media.display_title());
+            let mut text = media.display_title().to_owned();
             if let Ok(volume) = item.volume.trim().parse::<i32>() {
                 text += &format!(" v{volume}");
             }
             if !item.chapter.trim().is_empty() {
                 text += &format!(" ch. {}", item.chapter.trim());
             }
-            text
+            Progress::Matched(text)
         }
-        Status::NoMatch => "✖ No match".to_owned(),
-        Status::Failed(_) => "⚠ Error".to_owned(),
-    };
-    Some(RichText::new(text).small())
+        Status::NoMatch => Progress::NoMatch,
+        Status::Failed(_) => Progress::Failed,
+    }
 }
 
 /// "Berserk (1989) — Manga — 41 volumes".
@@ -461,40 +295,4 @@ fn result_label(media: &Media) -> String {
         (None, None) => String::new(),
     };
     format!("{}{year} — {}{length}", media.display_title(), media.kind_label())
-}
-
-fn match_preview(ui: &mut Ui, media: &Media, values: &FieldValues, cover_height: f32) {
-    let value = |field: &str| values.iter().find(|(f, _)| *f == field).map_or("", |(_, v)| v.as_str());
-
-    ui.horizontal_top(|ui| {
-        if let Some(url) = media.cover_url() {
-            ui.add(egui::Image::new(url).max_height(cover_height).max_width(cover_height / 1.5));
-        }
-        ui.vertical(|ui| {
-            // Long values (titles, credit lists) wrap beside the cover rather
-            // than widening the dialog. Leaves room for the label column.
-            let value_width = (ui.available_width() - 80.0).max(100.0);
-            egui::Grid::new("anilist_preview")
-                .num_columns(2)
-                .spacing([12.0, 4.0])
-                .max_col_width(value_width)
-                .show(ui, |ui| {
-                    for (field, label) in PREVIEW_FIELDS {
-                        ui.label(RichText::new(label).weak());
-                        ui.add(egui::Label::new(value(field)).wrap());
-                        ui.end_row();
-                    }
-                });
-            let summary = value("Summary");
-            if !summary.is_empty() {
-                ui.add_space(6.0);
-                let preview: String = summary.chars().take(SUMMARY_PREVIEW_CHARS).collect();
-                let ellipsis = if summary.chars().count() > SUMMARY_PREVIEW_CHARS { "…" } else { "" };
-                ui.label(RichText::new(format!("{preview}{ellipsis}")).small());
-            }
-            if !media.site_url.is_empty() {
-                ui.hyperlink_to("View on AniList", &media.site_url);
-            }
-        });
-    });
 }

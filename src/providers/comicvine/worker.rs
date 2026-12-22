@@ -11,6 +11,7 @@ use anyhow::Result;
 
 use super::api::{Client, Issue, Volume};
 use super::matching::{Lookup, normalize_name, normalize_number, rank_volumes};
+use crate::util::run_worker;
 
 /// How many of the best-ranked series to check for the issue number.
 const CANDIDATES_TO_TRY: usize = 3;
@@ -98,7 +99,7 @@ impl Worker {
                 *target
             }
         };
-        self.try_handle(request, emit)
+        run_worker(|| self.try_handle(request, emit))
             .unwrap_or_else(|e| Event::Failed { target, error: format!("{e:#}") })
     }
 
@@ -145,5 +146,87 @@ impl Worker {
         let issue = self.client.find_issue(volume_id, &key.1)?;
         self.issues.insert(key, issue.clone());
         Ok(issue)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::http::test_server::{Server, serve};
+
+    fn worker(server: &Server, ignored: &[&str]) -> Worker {
+        Worker {
+            client: Client::for_test(&server.url),
+            searches: HashMap::new(),
+            issues: HashMap::new(),
+            ignored_publishers: Arc::new(Mutex::new(ignored.iter().map(|&p| p.to_owned()).collect())),
+        }
+    }
+
+    fn found(results: &str) -> (u16, String) {
+        (200, format!(r#"{{"status_code": 1, "error": "OK", "results": {results}}}"#))
+    }
+
+    /// Two series called Saga: 1 has only issue 1, 2 has issues 1 and 2.
+    fn comicvine(path: &str) -> (u16, String) {
+        let path = path.replace("%3A", ":").replace("%2C", ",");
+        if path.starts_with("/search/") {
+            found(
+                r#"[{"id": 1, "name": "Saga", "start_year": "2012", "publisher": {"name": "Image"}},
+                    {"id": 2, "name": "Saga", "start_year": "2012", "publisher": {"name": "Panini"}}]"#,
+            )
+        } else if path.starts_with("/issue/") {
+            let id = if path.starts_with("/issue/4000-11/") { 11 } else { 22 };
+            found(&format!(r#"{{"id": {id}, "issue_number": "{}"}}"#, id % 10))
+        } else if path.contains("volume:1,issue_number:1&") {
+            found(r#"[{"id": 11}]"#)
+        } else if path.contains("volume:2,issue_number:2&") {
+            found(r#"[{"id": 22}]"#)
+        } else {
+            found("[]")
+        }
+    }
+
+    fn auto_match(number: &str) -> Request {
+        let lookup = Lookup { series: "Saga".into(), number: number.into(), ..Lookup::default() };
+        Request::AutoMatch { target: 7, lookup }
+    }
+
+    #[test]
+    fn tries_other_series_and_remembers_what_it_found() {
+        let server = serve(comicvine);
+        let mut worker = worker(&server, &[]);
+        for _ in 0..2 {
+            let Event::Matched { target: 7, volume, issue } = worker.handle(auto_match("2"), &|_| {}) else {
+                panic!("issue 2 is in the second series")
+            };
+            assert_eq!((volume.id, issue.id), (2, 22));
+        }
+        // The search, issue 2 in each series, and its details: once each.
+        assert_eq!(server.requests().len(), 4, "{:?}", server.requests());
+    }
+
+    #[test]
+    fn auto_match_skips_ignored_publishers_but_still_lists_them() {
+        let server = serve(comicvine);
+        let listed = std::cell::Cell::new(0);
+        let event = worker(&server, &["panini"]).handle(auto_match("2"), &|event| {
+            if let Event::Volumes { volumes, .. } = event {
+                listed.set(volumes.len());
+            }
+        });
+        assert!(matches!(event, Event::NoMatch { target: 7 }));
+        assert_eq!(listed.get(), 2);
+    }
+
+    #[test]
+    fn errors_name_the_comic_and_are_not_remembered() {
+        let server = serve(|_| (200, r#"{"status_code": 100, "error": "Invalid API Key", "results": []}"#.into()));
+        let mut worker = worker(&server, &[]);
+        for _ in 0..2 {
+            let Event::Failed { target: 7, error } = worker.handle(auto_match("1"), &|_| {}) else { panic!("should fail") };
+            assert!(error.contains("invalid ComicVine API key"), "{error}");
+        }
+        assert_eq!(server.requests().len(), 2);
     }
 }

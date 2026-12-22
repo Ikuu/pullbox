@@ -29,8 +29,9 @@ impl PullboxApp {
         }
     }
 
-    fn begin_scan(&mut self, ctx: &egui::Context, folder: Option<PathBuf>, automatic: bool) {
+    pub(super) fn begin_scan(&mut self, ctx: &egui::Context, folder: Option<PathBuf>, automatic: bool) {
         let install_watch = folder.is_none() && self.watch.as_ref().is_none_or(LibraryWatch::begin_scan);
+        let whole_library = folder.is_none();
         let (folders, label) = match folder {
             Some(folder) => {
                 let name = folder.file_name().unwrap_or(folder.as_os_str()).to_string_lossy().into_owned();
@@ -43,7 +44,7 @@ impl PullboxApp {
         }
         let ctx = ctx.clone();
         let handle = scanner::start(self.db_path.clone(), folders, install_watch, move || ctx.request_repaint());
-        self.scan = Some(ScanProgress { handle, label, automatic, done: 0, total: 0 });
+        self.scan = Some(ScanProgress { handle, label, automatic, whole_library, done: 0, total: 0 });
     }
 
     pub(super) fn poll_scan(&mut self) {
@@ -73,23 +74,37 @@ impl PullboxApp {
 
         if let Some(result) = finished {
             let automatic = scan.automatic;
-            self.scan = None;
+            let Some(scan) = self.scan.take() else { return };
             let scanned = result.is_ok();
             match result {
                 Ok(report) => {
+                    if !report.emptied.is_empty() && let Some(watch) = &self.watch {
+                        // Mounting a drive isn't a change the watch can see.
+                        watch.retry_later();
+                    }
+                    let problems = scan_errors(&report);
+                    let new_problem = problems.iter().any(|p| !self.scan_problems.contains(p));
+                    if scan.whole_library {
+                        self.scan_problems = problems.iter().cloned().collect();
+                    } else {
+                        self.scan_problems.extend(problems.iter().cloned());
+                    }
                     // Our own edits also generate file events. Leave the job
                     // summary and any problems alone if nothing changed.
-                    if automatic && report.updated == 0 && report.removed == 0 && report.errors.is_empty() {
+                    if automatic && report.updated == 0 && report.removed == 0 && !new_problem {
                         return;
                     }
                     let mut status = describe_scan(&report);
                     if report.to_tidy > 0 {
                         status += &format!(", {} new to tidy", report.to_tidy);
                     }
-                    let problems = !report.errors.is_empty() || !report.unavailable.is_empty();
-                    self.set_errors("Problems found while scanning", scan_errors(report));
-                    // A routine scan that found nothing wrong isn't worth interrupting for.
-                    if problems { self.notify(ToastKind::Warning, status) } else { self.status = status }
+                    // A routine scan that found nothing wrong, or only what an
+                    // earlier one did, isn't worth interrupting for.
+                    let warn = new_problem || (!automatic && !problems.is_empty());
+                    if new_problem || !automatic {
+                        self.set_errors("Problems found while scanning", problems);
+                    }
+                    if warn { self.notify(ToastKind::Warning, status) } else { self.status = status }
                 }
                 Err(e) => self.notify(ToastKind::Error, format!("Scan failed: {e:#}")),
             }
@@ -129,6 +144,9 @@ impl PullboxApp {
         if let Some(result) = finished {
             let kind = job.handle.kind;
             let tidy = job.tidy;
+            // The report only says so if comics were left out, which they
+            // aren't when stopped during the last one.
+            let stopping = job.handle.is_cancelling();
             self.job = None;
             let mut carry_on = false;
             let mut changes = None;
@@ -154,7 +172,7 @@ impl PullboxApp {
                             self.notify(toast, status);
                         }
                     }
-                    carry_on = !report.cancelled;
+                    carry_on = !stopping;
                 }
                 Err(e) => self.notify(ToastKind::Error, format!("{} failed: {e:#}", kind.title())),
             }
@@ -179,6 +197,8 @@ impl PullboxApp {
             Some("Wait for the current job to finish")
         } else if self.tidy.as_ref().is_some_and(TidyWindow::is_running) {
             Some("Wait for Tidy Up to finish")
+        } else if self.reading.is_some() {
+            Some("Wait for the comics' details to be read")
         } else {
             None
         }

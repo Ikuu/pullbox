@@ -129,16 +129,48 @@ impl Settings {
         }
     }
 
-    /// Loads settings, falling back to defaults if the file is missing or invalid.
-    pub fn load() -> Self {
-        let Some(path) = settings_path() else { return Self::default() };
-        match fs::read_to_string(&path) {
-            Ok(json) => serde_json::from_str(&json).unwrap_or_else(|e| {
-                eprintln!("ignoring invalid settings file {}: {e}", path.display());
-                Self::default()
-            }),
-            Err(_) => Self::default(),
+    /// Loads settings, with defaults if there's no file yet, and what went
+    /// wrong if they couldn't all be read.
+    pub fn load() -> (Self, Option<String>) {
+        settings_path().map(|path| Self::load_from(&path)).unwrap_or_default()
+    }
+
+    /// The next save replaces the file, so one that isn't valid is copied
+    /// first, and whichever settings in it can be read are kept.
+    fn load_from(path: &Path) -> (Self, Option<String>) {
+        let json = match fs::read(path) {
+            Ok(json) => json,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Default::default(),
+            Err(e) => return (Self::default(), Some(format!("Couldn't read your settings: {e}"))),
+        };
+        let error = match serde_json::from_slice(&json) {
+            Ok(settings) => return (settings, None),
+            Err(e) => e,
+        };
+        eprintln!("invalid settings file {}: {error}", path.display());
+        let backup = path.with_extension("json.bak");
+        let problem = match write_private(&backup, &json) {
+            Ok(()) => format!("Some settings couldn't be read and were reset. The old file is saved as {}", backup.display()),
+            Err(e) => format!("Some settings couldn't be read and were reset. The old file couldn't be backed up: {e}"),
+        };
+        (Self::salvage(&json), Some(problem))
+    }
+
+    /// The settings in `json` that are valid, with defaults for the rest.
+    fn salvage(json: &[u8]) -> Self {
+        let mut settings = Self::default();
+        let Ok(saved) = serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(json) else { return settings };
+        let mut valid = serde_json::Map::new();
+        for (name, value) in saved {
+            valid.insert(name.clone(), value);
+            match serde_json::from_value(valid.clone().into()) {
+                Ok(read) => settings = read,
+                Err(_) => {
+                    valid.remove(&name);
+                }
+            }
         }
+        settings
     }
 
     pub fn save(&self) -> Result<()> {
@@ -230,6 +262,32 @@ pub fn settings_path() -> Option<PathBuf> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn keeps_what_it_can_of_an_invalid_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let backup = dir.path().join("settings.json.bak");
+        assert_eq!(Settings::load_from(&path), (Settings::default(), None), "no file yet");
+
+        // A view from some other version, beside settings that are fine.
+        let json = r#"{"comicvine_api_key": "key", "default_view": "carousel", "metron_password": "secret", "recent_days": 3}"#;
+        fs::write(&path, json).unwrap();
+        let (settings, problem) = Settings::load_from(&path);
+        let expected =
+            Settings { comicvine_api_key: "key".into(), metron_password: "secret".into(), recent_days: 3, ..Default::default() };
+        assert_eq!(settings, expected);
+        assert!(problem.unwrap().contains("settings.json.bak"));
+        assert_eq!(fs::read_to_string(&backup).unwrap(), json);
+        assert_eq!(fs::metadata(&backup).unwrap().permissions().mode() & 0o777, 0o600);
+
+        // Cut short, so nothing in it can be read.
+        fs::write(&path, &json[..40]).unwrap();
+        let (settings, problem) = Settings::load_from(&path);
+        assert_eq!(settings, Settings::default());
+        assert!(problem.is_some());
+        assert_eq!(fs::read_to_string(&backup).unwrap(), json[..40]);
+    }
 
     #[test]
     fn settings_file_is_private() {

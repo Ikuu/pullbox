@@ -7,8 +7,8 @@ use std::path::Path;
 
 use zip::ZipArchive;
 
-use super::{Format, cbr, is_comicinfo_entry, is_junk_entry, looks_like_image, sorted_pages};
-use crate::comicinfo::ComicInfo;
+use super::{Format, cbr, cbz, is_comicinfo_entry, is_junk_entry, looks_like_image, sorted_pages};
+use crate::comicinfo::{self, ComicInfo};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Problem {
@@ -72,7 +72,7 @@ pub fn check(path: &Path, full: bool) -> Vec<Problem> {
 fn check_cbz(path: &Path, full: bool) -> Result<Vec<Problem>, String> {
     let file = File::open(path).map_err(|e| e.to_string())?;
     let mut archive = ZipArchive::new(BufReader::new(file)).map_err(|e| e.to_string())?;
-    let names: Vec<String> = archive.file_names().map(str::to_owned).collect();
+    let names: Vec<String> = cbz::entry_names(&archive).map_err(|e| e.to_string())?;
     let pages = sorted_pages(names.iter().map(String::as_str));
 
     let mut problems = Vec::new();
@@ -105,8 +105,8 @@ fn check_cbz(path: &Path, full: bool) -> Result<Vec<Problem>, String> {
 
     let info = match names.iter().find(|n| is_comicinfo_entry(n)) {
         Some(name) => {
-            let mut xml = String::new();
-            match archive.by_name(name).map_err(std::io::Error::other).and_then(|mut e| e.read_to_string(&mut xml)) {
+            let mut xml = Vec::new();
+            match archive.by_name(name).map_err(std::io::Error::other).and_then(|mut e| e.read_to_end(&mut xml)) {
                 Ok(_) => Some(xml),
                 Err(e) => {
                     problems.push(Problem::Damaged(format!("{name}: {e}")));
@@ -139,7 +139,7 @@ fn check_cbr(path: &Path, full: bool) -> Result<Vec<Problem>, String> {
 }
 
 /// The checks that only need the archive's listing and ComicInfo.xml.
-fn common_checks(problems: &mut Vec<Problem>, names: &[String], page_count: usize, info: Option<&str>) {
+fn common_checks(problems: &mut Vec<Problem>, names: &[String], page_count: usize, info: Option<&[u8]>) {
     if page_count == 0 {
         problems.push(Problem::NoPages);
     }
@@ -148,7 +148,7 @@ fn common_checks(problems: &mut Vec<Problem>, names: &[String], page_count: usiz
     if !junk.is_empty() {
         problems.push(Problem::Junk(junk));
     }
-    match info.map(ComicInfo::parse) {
+    match info.map(|xml| comicinfo::decode(xml).and_then(|xml| ComicInfo::parse(&xml))) {
         Some(Ok(info)) => {
             let actual = u32::try_from(page_count).unwrap_or(u32::MAX);
             if let Some(tagged) = info.get("PageCount").and_then(|v| v.parse::<u32>().ok())

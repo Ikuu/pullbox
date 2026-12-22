@@ -77,6 +77,11 @@ impl LibraryWatch {
         state.changed.map(|last| last + QUIET).or(state.retry)
     }
 
+    /// Scan again in a while, watching the folders afresh.
+    pub fn retry_later(&self) {
+        self.pending.lock().unwrap().retry = Some(Instant::now() + RETRY);
+    }
+
     /// A whole-library scan covers earlier changes. Keep listening for
     /// later ones, unless the worker needs to re-register the watches.
     pub fn begin_scan(&self) -> bool {

@@ -45,8 +45,7 @@ impl PullboxApp {
                 self.report_error(counted);
             }
             Some(PullListOutcome::OpenSettings) => {
-                let message = "Enter your ComicVine API key to check the pull list.".to_owned();
-                self.settings_dialog = Some(SettingsDialog::new(self.settings.clone(), Some(message)));
+                self.open_settings(Some("Enter your ComicVine API key to check the pull list."));
             }
             Some(PullListOutcome::Show(path)) => self.show_comic(&path),
             None => {}

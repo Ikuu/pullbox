@@ -13,6 +13,52 @@ use anyhow::{Context, Result};
 /// The file name ComicRack stores metadata under inside an archive.
 pub const FILE_NAME: &str = "ComicInfo.xml";
 
+/// The text of a ComicInfo.xml file. It should be UTF-8, but some tools write
+/// UTF-16, or Latin-1 with a declaration saying so. An error if it's neither,
+/// so that text which can't be read properly isn't edited and saved.
+pub fn decode(bytes: &[u8]) -> Result<String> {
+    let utf16 = |bytes: &[u8], unit: fn([u8; 2]) -> u16| {
+        let units: Vec<u16> = bytes.as_chunks().0.iter().map(|&pair| unit(pair)).collect();
+        String::from_utf16(&units).context("ComicInfo.xml isn't valid UTF-16")
+    };
+    match bytes {
+        [0xFF, 0xFE, text @ ..] => return utf16(text, u16::from_le_bytes),
+        [0xFE, 0xFF, text @ ..] => return utf16(text, u16::from_be_bytes),
+        _ => {}
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Ok(text.to_owned()),
+        Err(_) if declares_latin1(bytes) => Ok(bytes.iter().map(|&b| latin1(b)).collect()),
+        Err(e) => Err(e).context("ComicInfo.xml isn't valid UTF-8"),
+    }
+}
+
+/// Like [`decode`], with anything unreadable replaced: for showing a comic
+/// in the library, where most of its metadata is better than none.
+pub fn decode_lossy(bytes: &[u8]) -> String {
+    decode(bytes).unwrap_or_else(|_| String::from_utf8_lossy(bytes).into_owned())
+}
+
+/// Whether the XML declaration names Latin-1, or Windows' version of it.
+fn declares_latin1(bytes: &[u8]) -> bool {
+    let start = String::from_utf8_lossy(&bytes[..bytes.len().min(200)]).to_ascii_lowercase();
+    let declaration = start.split("?>").next().unwrap_or_default();
+    declaration.starts_with("<?xml") && ["iso-8859-1", "latin1", "latin-1", "windows-1252"].iter().any(|name| declaration.contains(name))
+}
+
+/// A Windows-1252 character. That's Latin-1 with punctuation in place of
+/// control characters, and what files declaring either usually are.
+fn latin1(byte: u8) -> char {
+    const PUNCTUATION: [char; 32] = [
+        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}', '\u{90}', '‘', '’', '“', '”', '•',
+        '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ',
+    ];
+    match byte {
+        0x80..=0x9F => PUNCTUATION[usize::from(byte - 0x80)],
+        _ => char::from(byte),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum Value {
     Text { tag: String, text: String },
@@ -196,6 +242,25 @@ mod tests {
   <GTIN>123</GTIN>
   <Pages><Page Image="0" Type="FrontCover"/></Pages>
 </ComicInfo>"#;
+
+    #[test]
+    fn reads_other_text_encodings() {
+        let xml = "<ComicInfo><Series>Astérix</Series><Title>L’Odyssée</Title></ComicInfo>";
+        let series = |bytes: &[u8]| ComicInfo::parse(&decode(bytes).unwrap()).unwrap().get("Series").map(str::to_owned);
+        assert_eq!(series(xml.as_bytes()).as_deref(), Some("Astérix"));
+        let le: Vec<u8> = [0xFF, 0xFE].into_iter().chain(xml.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        assert_eq!(series(&le).as_deref(), Some("Astérix"));
+        let be: Vec<u8> = [0xFE, 0xFF].into_iter().chain(xml.encode_utf16().flat_map(u16::to_be_bytes)).collect();
+        assert_eq!(series(&be).as_deref(), Some("Astérix"));
+
+        let latin1 = b"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><ComicInfo><Title>L\x92Odyss\xe9e</Title></ComicInfo>";
+        assert_eq!(ComicInfo::parse(&decode(latin1).unwrap()).unwrap().get("Title"), Some("L’Odyssée"));
+
+        // Nothing says what this is: fine to list, but not to edit and save.
+        let unknown = b"<ComicInfo><Series>Ast\xe9rix</Series></ComicInfo>";
+        assert!(decode(unknown).is_err());
+        assert_eq!(ComicInfo::parse(&decode_lossy(unknown)).unwrap().get("Series"), Some("Ast\u{fffd}rix"));
+    }
 
     #[test]
     fn parses_simple_and_complex_elements() {

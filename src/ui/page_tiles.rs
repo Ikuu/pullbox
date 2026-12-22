@@ -14,6 +14,7 @@ use super::widgets::{loading, paint_badge};
 use crate::archive::CbzReader;
 use crate::bad_pages::{self, Fingerprint, NewBadPage};
 use crate::theme;
+use crate::util::run_worker;
 
 /// Thumbnails are decoded at twice their size, for HiDPI screens, which is
 /// also the size bad pages are fingerprinted at.
@@ -239,8 +240,8 @@ impl PageImages {
         }
         let (path, name, tx, ctx) = (self.path.clone(), name.to_owned(), self.preview_requests.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let bytes = CbzReader::open(&path).and_then(|mut reader| reader.read(&name));
-            let _ = tx.send((name, bytes.ok().and_then(|b| decode(&b, PREVIEW_MAX))));
+            let image = run_worker(|| Ok(decode(&CbzReader::open(&path)?.read(&name)?, PREVIEW_MAX)));
+            let _ = tx.send((name, image.unwrap_or_default()));
             ctx.request_repaint();
         });
     }
@@ -308,7 +309,7 @@ pub fn read_bad_pages(path: &Path, pages: Vec<(String, usize)>, tx: Sender<Marke
         let mut reader = CbzReader::open(&path);
         for (name, number) in pages {
             let page = match &mut reader {
-                Ok(reader) => reader.read(&name).and_then(|bytes| NewBadPage::from_page(&bytes, &path, number)),
+                Ok(reader) => run_worker(|| NewBadPage::from_page(&reader.read(&name)?, &path, number)),
                 Err(e) => Err(anyhow::anyhow!("{e:#}")),
             };
             let _ = tx.send(page.map_err(|e| format!("{name}: {e:#}")));
@@ -348,10 +349,12 @@ fn load_thumbnails(path: &Path, names: &[String], ctx: &egui::Context, closed: &
                     return;
                 }
                 let bytes = reader.as_mut().and_then(|r| r.read(name).ok());
-                let image = bytes.and_then(|b| image::load_from_memory(&b).ok());
-                let loaded = image.map(|image| {
-                    let fingerprint = Fingerprint::of(&image);
-                    (color_image(&bad_pages::shrink(&image)), fingerprint)
+                let loaded = bytes.and_then(|bytes| {
+                    run_worker(|| {
+                        let image = image::load_from_memory(&bytes)?;
+                        Ok((color_image(&bad_pages::shrink(&image)), Fingerprint::of(&image)))
+                    })
+                    .ok()
                 });
                 if tx.send((name.clone(), loaded)).is_err() {
                     return;

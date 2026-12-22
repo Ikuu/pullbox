@@ -61,10 +61,23 @@ fn rewrite_cbz_with(path: &Path, rewrite: &Rewrite, dispose: Dispose) -> Result<
     replace_with(path, stamp, pages, dispose, |out| rewrite::write(path, rewrite, out))
 }
 
+/// Somewhere to unpack a comic. `/tmp` is often held in memory, which a few
+/// hundred megabytes of pages would fill, so on Linux it's `/var/tmp`, the
+/// place for large temporary files, unless `TMPDIR` says otherwise.
+fn work_dir() -> std::io::Result<tempfile::TempDir> {
+    if cfg!(target_os = "linux")
+        && std::env::var_os("TMPDIR").is_none()
+        && let Ok(dir) = tempfile::Builder::new().prefix("pullbox-").tempdir_in("/var/tmp")
+    {
+        return Ok(dir);
+    }
+    tempfile::tempdir()
+}
+
 fn convert_to_cbz_with(path: &Path, dispose: Dispose) -> Result<PathBuf> {
     let stamp = version(path)?;
     let pages = archive::read_summary(path)?.page_count as usize;
-    let work = tempfile::tempdir()?;
+    let work = work_dir()?;
     archive::extract_all(path, work.path())?;
     replace_with(path, stamp, pages, dispose, |out| archive::pack_directory(work.path(), out))
 }
@@ -72,7 +85,7 @@ fn convert_to_cbz_with(path: &Path, dispose: Dispose) -> Result<PathBuf> {
 fn compress_avif_with(path: &Path, options: CompressOptions, dispose: Dispose) -> Result<PathBuf> {
     let stamp = version(path)?;
     let pages = archive::read_summary(path)?.page_count as usize;
-    let work = tempfile::tempdir()?;
+    let work = work_dir()?;
     archive::extract_all(path, work.path())?;
 
     if avif::encode_directory(work.path(), options)? == 0 {
@@ -245,7 +258,7 @@ mod tests {
         assert!(after < before, "{after} should be smaller than {before}");
 
         let mut zip = zip::ZipArchive::new(fs::File::open(&cbz).unwrap()).unwrap();
-        let names: Vec<_> = zip.file_names().map(str::to_owned).collect();
+        let names = archive::entry_names(&zip).unwrap();
         assert!(names.iter().all(|n| !n.ends_with(".jpg")), "{names:?}");
         assert!(zip.by_name("ComicInfo.xml").is_ok());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "no temp files left behind");
