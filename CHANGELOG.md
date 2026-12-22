@@ -5,6 +5,29 @@ section as its GitHub release notes, followed by
 `packaging/release-install.md`. Keep each entry on one line: GitHub shows
 line breaks in release notes as they are.
 
+## 0.11.0 – 2026-12-22
+
+### Changes
+- Opening Compress or Tidy Up with thousands of comics selected no longer freezes the window: with 20,000 selected, Compress went from 11.5 seconds to a few milliseconds
+- Edit Info and Tidy Up's Check Details step read comics in the background, showing progress if it takes a while. Edit Info can be cancelled while it reads
+- BMP and TIFF pages can be compressed to AVIF
+- When none of a comic's pages can be compressed, the error says why
+- Comics are unpacked in `/var/tmp` on Linux rather than `/tmp`, which is often held in memory. Set `TMPDIR` to use somewhere else
+- Requests to ComicVine, AniList, Metron and MangaUpdates keep to each service's rate limit across the whole app, not just within each window
+- Building from source needs Rust 1.95, which Cargo now checks
+
+### Bug Fixes
+- Security: a CBZ containing links or unsafe paths is refused when it's unpacked, as a crafted one could create links to files outside its folder. The zip, SQLite, TLS and other libraries with known vulnerabilities are updated
+- A library folder that's suddenly empty, such as an unmounted drive, keeps its comics and their data instead of removing them, and is checked again until they're back
+- A settings file that can't be read no longer resets everything: the settings that are valid are kept, and the old file is saved as `settings.json.bak`
+- Stopping Tidy Up during a step's last comic stops it, instead of carrying on to the next step
+- A file name that isn't valid UTF-8 is reported instead of stopping the whole scan
+- ComicInfo.xml files in UTF-16, Latin-1 or Windows-1252 are read properly
+- Pages ending in `.tiff` count as pages. Comics already in the library keep their old page count until the file changes
+- The Series Check no longer counts millions of missing issues when an issue number is really a date
+- Automatic scans warn about a problem once, instead of every time
+- An unexpected error in a background task is reported, instead of leaving the window waiting
+
 ## 0.10.0 – 2026-12-16
 
 ### Additions
