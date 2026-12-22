@@ -1,0 +1,27 @@
+name: Audit
+
+# Checks the dependencies for known vulnerabilities: when they change, and
+# weekly, as most are found long after a version is released. Apart from CI,
+# so a new one doesn't fail changes that have nothing to do with it.
+on:
+  push:
+    branches: [main]
+    paths: [Cargo.lock, .github/workflows/audit.yml]
+  pull_request:
+    paths: [Cargo.lock, .github/workflows/audit.yml]
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - run: cargo audit
