@@ -8,6 +8,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::providers::http::{Http, Service, ServiceError};
+use crate::util::natural_cmp;
 
 const BASE_URL: &str = "https://comicvine.gamespot.com/api";
 /// ComicVine throttles clients making more than about one request per second.
@@ -16,6 +17,9 @@ static SERVICE: Service =
 
 const VOLUME_FIELDS: &str = "id,name,start_year,publisher,count_of_issues,image";
 const ISSUE_LIST_FIELDS: &str = "id";
+const LISTED_ISSUE_FIELDS: &str = "id,issue_number,name,cover_date,store_date,site_detail_url,image";
+/// The most issues ComicVine lists at once.
+const PAGE_SIZE: usize = 100;
 const ISSUE_DETAIL_FIELDS: &str = "id,name,issue_number,cover_date,description,site_detail_url,image,volume,\
      person_credits,character_credits,team_credits,location_credits,story_arc_credits";
 
@@ -112,7 +116,8 @@ struct IssueVolume {
     volume: VolumeRef,
 }
 
-/// An issue as listed for a series, for the pull list.
+/// An issue as listed for a series, for the pull list and for picking one
+/// in a look-up.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct ListedIssue {
     pub id: u64,
@@ -212,11 +217,37 @@ impl Client {
             "/issues/",
             &[
                 ("filter", &filter),
-                ("field_list", "id,issue_number,name,cover_date,store_date,site_detail_url,image"),
+                ("field_list", LISTED_ISSUE_FIELDS),
                 ("sort", "cover_date:desc"),
                 ("limit", "100"),
             ],
         )
+    }
+
+    /// Every issue of a series, by number.
+    pub fn all_issues(&self, volume_id: u64) -> Result<Vec<ListedIssue>> {
+        let filter = format!("volume:{volume_id}");
+        let mut issues: Vec<ListedIssue> = Vec::new();
+        loop {
+            let offset = issues.len().to_string();
+            let page: Vec<ListedIssue> = self.get(
+                "/issues/",
+                &[
+                    ("filter", &filter),
+                    ("field_list", LISTED_ISSUE_FIELDS),
+                    ("sort", "id:asc"),
+                    ("limit", &PAGE_SIZE.to_string()),
+                    ("offset", &offset),
+                ],
+            )?;
+            let last = page.len() < PAGE_SIZE;
+            issues.extend(page);
+            if last {
+                break;
+            }
+        }
+        issues.sort_by(|a, b| natural_cmp(&a.issue_number, &b.issue_number));
+        Ok(issues)
     }
 
     fn get<T: DeserializeOwned>(&self, path: &str, params: &[(&str, &str)]) -> Result<T> {

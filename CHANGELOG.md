@@ -5,6 +5,14 @@ section as its GitHub release notes, followed by
 `packaging/release-install.md`. Keep each entry on one line: GitHub shows
 line breaks in release notes as they are.
 
+## Unreleased
+
+### Additions
+- ComicVine look-ups have an Issue menu listing the series' issues, to choose another when the wrong one was matched. Hover over an issue for its cover
+
+### Bug Fixes
+- Clicking a series on ComicVine for a comic with no issue number, such as a trade named `v03`, asks which issue it is instead of using the first one
+
 ## 0.11.0 – 2026-12-22
 
 ### Changes

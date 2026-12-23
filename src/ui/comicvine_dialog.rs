@@ -8,7 +8,7 @@ use egui::{RichText, Ui};
 
 use super::lookup_dialog::{FieldValues, Frame, LookupDialog, Progress, Row, Sizes, match_preview};
 use super::widgets;
-use crate::comicvine::{self, Event, Issue, Lookup, Request, Session, Volume};
+use crate::comicvine::{self, Event, Issue, ListedIssue, Lookup, Request, Session, Volume};
 
 /// A comic to look up.
 pub struct Target {
@@ -28,6 +28,13 @@ enum Status {
     Failed(String),
 }
 
+/// The issues of the series picked, for the user to pick from.
+struct IssueList {
+    volume_id: u64,
+    /// `None` until they've been listed.
+    issues: Option<Result<Vec<ListedIssue>, String>>,
+}
+
 struct Item {
     path: PathBuf,
     file_name: String,
@@ -38,6 +45,10 @@ struct Item {
     /// Series found by the last search, for the user to pick from.
     volumes: Vec<Volume>,
     searching_volumes: bool,
+    /// The series matched, or the one the user clicked.
+    picked: Option<Volume>,
+    /// Only listed once they're needed, as it takes another request.
+    issue_list: Option<IssueList>,
     /// Narrow the series found to one start year or publisher.
     year_filter: Option<i32>,
     publisher_filter: Option<String>,
@@ -46,6 +57,12 @@ struct Item {
 }
 
 impl Item {
+    /// The issues of the series picked, if they've been asked for.
+    fn issues(&self) -> Option<&IssueList> {
+        let picked = self.picked.as_ref()?;
+        self.issue_list.as_ref().filter(|list| list.volume_id == picked.id)
+    }
+
     /// Clears filters that no series found matches any more.
     fn drop_stale_filters(&mut self) {
         if let Some(year) = self.year_filter
@@ -93,7 +110,10 @@ impl ComicVineDialog {
     ) -> Self {
         let ctx = ctx.clone();
         let session = Session::start(api_key, ignored_publishers.clone(), move || ctx.request_repaint());
+        Self::with_session(session, targets, ignored_publishers, apply_label)
+    }
 
+    fn with_session(session: Session, targets: Vec<Target>, ignored_publishers: Vec<String>, apply_label: &'static str) -> Self {
         let items = targets
             .into_iter()
             .enumerate()
@@ -106,6 +126,8 @@ impl ComicVineDialog {
                     status: Status::Searching,
                     volumes: Vec::new(),
                     searching_volumes: true,
+                    picked: None,
+                    issue_list: None,
                     year_filter: None,
                     publisher_filter: None,
                     apply: false,
@@ -164,10 +186,18 @@ impl LookupDialog for ComicVineDialog {
                     item.drop_stale_filters();
                 }
                 Event::Matched { target, volume, issue } => {
-                    let values = comicvine::comicinfo_values(&volume, &issue);
                     let item = &mut self.items[target];
+                    // The user has since clicked another series.
+                    if item.picked.as_ref().is_some_and(|picked| picked.id != volume.id) {
+                        continue;
+                    }
+                    item.picked = Some(volume.clone());
+                    let values = comicvine::comicinfo_values(&volume, &issue);
                     item.status = Status::Matched { volume, issue, values };
                     item.apply = true;
+                }
+                Event::Issues { target, volume_id, issues } => {
+                    self.items[target].issue_list = Some(IssueList { volume_id, issues: Some(issues) });
                 }
                 Event::NoMatch { target } => self.set_unmatched(target, Status::NoMatch),
                 Event::Failed { target, error } => {
@@ -183,8 +213,7 @@ impl LookupDialog for ComicVineDialog {
             match &item.status {
                 Status::Searching => Progress::Searching,
                 Status::Matched { volume, issue, .. } => {
-                    let year = volume.start_year().map(|y| format!(" ({y})")).unwrap_or_default();
-                    Progress::Matched(format!("{}{year} #{}", volume.name, issue.issue_number))
+                    Progress::Matched(format!("{} #{}", volume_name(volume), issue.issue_number))
                 }
                 Status::NoMatch => Progress::NoMatch,
                 Status::Failed(_) => Progress::Failed,
@@ -289,10 +318,7 @@ impl LookupDialog for ComicVineDialog {
                     widgets::loading(ui, "Searching series…");
                     return;
                 }
-                let current = match &item.status {
-                    Status::Matched { volume, .. } => Some(volume.id),
-                    _ => None,
-                };
+                let current = item.picked.as_ref().map(|v| v.id);
                 let shown = visible.iter().filter(|v| {
                     item.year_filter.is_none_or(|year| v.start_year() == Some(year))
                         && item.publisher_filter.as_ref().is_none_or(|p| v.publisher_name() == p)
@@ -316,6 +342,7 @@ impl LookupDialog for ComicVineDialog {
                     }
                     if response.clicked() {
                         item.status = Status::Searching;
+                        item.picked = Some((*volume).clone());
                         self.session.send(Request::MatchInVolume {
                             target,
                             volume: (*volume).clone(),
@@ -330,17 +357,16 @@ impl LookupDialog for ComicVineDialog {
 
         ui.separator();
         let preview_top = ui.cursor().top();
+        issue_picker(ui, &self.session, target, item);
         match &item.status {
+            Status::Searching if item.number.trim().is_empty() => widgets::loading(ui, "Finding its issues…"),
             Status::Searching => widgets::loading(ui, &format!("Finding issue #{}…", item.number.trim())),
             Status::Matched { issue, values, .. } => {
                 let cover = issue.image.as_ref().map(|image| image.small_url.as_str());
                 match_preview(ui, Self::SOURCE, cover, &issue.site_detail_url, &PREVIEW_FIELDS, values, sizes.cover_height());
             }
             Status::NoMatch => {
-                ui.label(format!(
-                    "No issue #{} found. Pick a different series above, or change the search.",
-                    item.number
-                ));
+                ui.label(no_match_text(item.number.trim(), item.picked.as_ref()));
             }
             Status::Failed(error) => {
                 ui.colored_label(ui.visuals().error_fg_color, error);
@@ -376,11 +402,210 @@ fn counts<T: Ord>(values: impl Iterator<Item = T>) -> Vec<(T, usize)> {
     counts.into_iter().collect()
 }
 
-fn volume_label(volume: &Volume) -> String {
+const ISSUE_MENU_HEIGHT: f32 = 320.0;
+
+/// The issue matched, and a menu of the series' others to choose instead.
+fn issue_picker(ui: &mut Ui, session: &Session, target: usize, item: &mut Item) {
+    let Some(volume) = item.picked.clone() else { return };
+    let (current, text) = match &item.status {
+        Status::Matched { issue, .. } => {
+            (Some(issue.id), issue_label(&issue.issue_number, issue.name.as_deref(), issue.cover_date.as_deref()))
+        }
+        _ => (None, "Choose an issue…".to_owned()),
+    };
+    let mut clicked = None;
+    let mut open = false;
+    ui.horizontal(|ui| {
+        ui.label("Issue");
+        let width = (ui.available_width() - 20.0).min(420.0);
+        egui::ComboBox::from_id_salt("comicvine_issue")
+            .width(width)
+            .height(ISSUE_MENU_HEIGHT)
+            .truncate()
+            .selected_text(text)
+            .show_ui(ui, |ui| {
+                open = true;
+                match item.issues().and_then(|list| list.issues.as_ref()) {
+                    None => {
+                        // An open menu can shrink to fit its list, but not grow.
+                        ui.set_min_height(ISSUE_MENU_HEIGHT);
+                        widgets::loading(ui, "Finding its issues…");
+                    }
+                    Some(Err(error)) => {
+                        ui.colored_label(ui.visuals().error_fg_color, error);
+                    }
+                    Some(Ok(issues)) if issues.is_empty() => {
+                        ui.label(RichText::new("ComicVine has no issues for this series.").weak());
+                    }
+                    Some(Ok(issues)) => {
+                        for issue in issues {
+                            let label = issue_label(&issue.issue_number, issue.name.as_deref(), issue.cover_date.as_deref());
+                            let response = ui.add(widgets::selectable(current == Some(issue.id), label)).on_hover_ui(|ui| {
+                                if let Some(url) = issue.cover_url() {
+                                    ui.add(egui::Image::new(url).max_height(260.0));
+                                }
+                            });
+                            if response.clicked() {
+                                clicked = Some((issue.id, issue.issue_number.clone()));
+                            }
+                        }
+                    }
+                }
+            });
+    });
+    ui.add_space(4.0);
+
+    if open && item.issues().is_none() {
+        item.issue_list = Some(IssueList { volume_id: volume.id, issues: None });
+        session.send(Request::ListIssues { target, volume_id: volume.id });
+    }
+    if let Some((issue_id, number)) = clicked
+        && current != Some(issue_id)
+    {
+        item.number = number;
+        item.status = Status::Searching;
+        session.send(Request::PickIssue { target, volume, issue_id });
+    }
+}
+
+/// "#3 — Vol. 3: Season of the Witch (2026)".
+fn issue_label(number: &str, name: Option<&str>, cover_date: Option<&str>) -> String {
+    let name = name.filter(|n| !n.trim().is_empty()).map(|n| format!(" — {n}")).unwrap_or_default();
+    let year = cover_date.and_then(|d| d.split('-').next()).filter(|y| !y.is_empty()).map(|y| format!(" ({y})")).unwrap_or_default();
+    format!("#{number}{name}{year}")
+}
+
+fn no_match_text(number: &str, picked: Option<&Volume>) -> String {
+    match (number, picked) {
+        ("", None) => "There's no issue number to look for. Pick the series above, then choose the issue.".to_owned(),
+        ("", Some(volume)) => format!("Choose which issue of {} this is.", volume_name(volume)),
+        (_, None) => format!("No issue #{number} found. Pick a series above, or change the search."),
+        (_, Some(volume)) => {
+            format!("{} has no issue #{number}. Choose one of its issues, or pick a different series above.", volume_name(volume))
+        }
+    }
+}
+
+/// "Saga (2012)".
+fn volume_name(volume: &Volume) -> String {
     let year = volume.start_year().map(|y| format!(" ({y})")).unwrap_or_default();
+    format!("{}{year}", volume.name)
+}
+
+fn volume_label(volume: &Volume) -> String {
     let publisher = match volume.publisher_name() {
         "" => String::new(),
         name => format!(" — {name}"),
     };
-    format!("{}{year}{publisher} — {} issues", volume.name, volume.count_of_issues)
+    let issues = if volume.count_of_issues == 1 { "issue" } else { "issues" };
+    format!("{}{publisher} — {} {issues}", volume_name(volume), volume.count_of_issues)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::{Receiver, Sender};
+
+    use super::*;
+
+    fn volume() -> Volume {
+        serde_json::from_str(r#"{"id": 5, "name": "Absolute Wonder Woman", "start_year": "2025", "count_of_issues": 3}"#).unwrap()
+    }
+
+    fn issue(number: u64) -> Box<Issue> {
+        serde_json::from_str(&format!(r#"{{"id": {number}, "issue_number": "{number}", "name": "Vol. {number}"}}"#)).unwrap()
+    }
+
+    fn listed() -> Vec<ListedIssue> {
+        let json = |n| format!(r#"{{"id": {n}, "issue_number": "{n}", "name": "Vol. {n}", "cover_date": "2026-01-01"}}"#);
+        (1..=3).map(|n| serde_json::from_str(&json(n)).unwrap()).collect()
+    }
+
+    /// A dialog for one comic, past its auto-match request.
+    fn dialog(number: &str) -> (ComicVineDialog, Receiver<Request>, Sender<Event>) {
+        let (session, requests, events) = Session::for_test();
+        let lookup = Lookup { series: "Absolute Wonder Woman".into(), number: number.into(), year: None };
+        let target = Target { path: "/a.cbz".into(), file_name: "a.cbz".into(), lookup };
+        let dialog = ComicVineDialog::with_session(session, vec![target], Vec::new(), "Apply");
+        assert!(matches!(requests.try_recv(), Ok(Request::AutoMatch { .. })));
+        events.send(Event::Volumes { target: 0, volumes: vec![volume()] }).unwrap();
+        (dialog, requests, events)
+    }
+
+    /// Draws the dialog until it settles. Returns the texts shown, and where.
+    fn draw(dialog: &mut ComicVineDialog, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<(String, egui::Rect)> {
+        fn texts(shape: &egui::Shape, found: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => found.push((text.galley.text().to_owned(), text.visual_bounding_rect())),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| texts(shape, found)),
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        for events in std::iter::once(events).chain(vec![Vec::new(); 3]) {
+            let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0)));
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect, events, ..Default::default() }, |ui| {
+                let ctx = ui.ctx().clone();
+                dialog.show(&ctx);
+            });
+            output.textures_delta.clear();
+            found.clear();
+            output.shapes.iter().for_each(|clipped| texts(&clipped.shape, &mut found));
+        }
+        found
+    }
+
+    fn click(dialog: &mut ComicVineDialog, ctx: &egui::Context, text: &str) {
+        let shown = draw(dialog, ctx, Vec::new());
+        let Some((_, rect)) = shown.iter().find(|(t, _)| t.starts_with(text)) else { panic!("no “{text}” in {shown:?}") };
+        let pos = rect.center();
+        let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        draw(dialog, ctx, vec![egui::Event::PointerMoved(pos)]);
+        draw(dialog, ctx, vec![button(true), button(false)]);
+    }
+
+    fn context() -> egui::Context {
+        let ctx = egui::Context::default();
+        crate::theme::apply_for_test(&ctx);
+        ctx
+    }
+
+    #[test]
+    fn another_issue_can_be_chosen_from_the_menu() {
+        let ctx = context();
+        let (mut dialog, requests, events) = dialog("1");
+        events.send(Event::Matched { target: 0, volume: volume(), issue: issue(1) }).unwrap();
+        draw(&mut dialog, &ctx, Vec::new());
+        assert!(requests.try_recv().is_err(), "the issues aren't listed until they're wanted");
+
+        click(&mut dialog, &ctx, "#1 — Vol. 1");
+        assert!(matches!(requests.try_recv(), Ok(Request::ListIssues { target: 0, volume_id: 5 })));
+        assert!(requests.try_recv().is_err(), "and only once");
+        events.send(Event::Issues { target: 0, volume_id: 5, issues: Ok(listed()) }).unwrap();
+
+        click(&mut dialog, &ctx, "#3 — Vol. 3 (2026)");
+        assert!(matches!(requests.try_recv(), Ok(Request::PickIssue { target: 0, issue_id: 3, .. })));
+        assert_eq!(dialog.items[0].number, "3");
+        events.send(Event::Matched { target: 0, volume: volume(), issue: issue(3) }).unwrap();
+        draw(&mut dialog, &ctx, Vec::new());
+        let applied = dialog.to_apply();
+        assert!(applied[0].1.contains(&("Title", "Vol. 3".to_owned())), "{applied:?}");
+    }
+
+    #[test]
+    fn a_series_picked_without_a_number_asks_which_issue() {
+        let ctx = context();
+        let (mut dialog, requests, events) = dialog("");
+        events.send(Event::NoMatch { target: 0 }).unwrap();
+        click(&mut dialog, &ctx, "Absolute Wonder Woman (2025) — 3 issues");
+        assert!(matches!(requests.try_recv(), Ok(Request::MatchInVolume { number, .. }) if number.is_empty()));
+        events.send(Event::Issues { target: 0, volume_id: 5, issues: Ok(listed()) }).unwrap();
+        events.send(Event::NoMatch { target: 0 }).unwrap();
+
+        let shown = draw(&mut dialog, &ctx, Vec::new());
+        assert!(shown.iter().any(|(t, _)| t == "Choose which issue of Absolute Wonder Woman (2025) this is."), "{shown:?}");
+        assert!(dialog.to_apply().is_empty(), "nothing is guessed");
+        click(&mut dialog, &ctx, "Choose an issue…");
+        click(&mut dialog, &ctx, "#2 — Vol. 2 (2026)");
+        assert!(matches!(requests.try_recv(), Ok(Request::PickIssue { issue_id: 2, .. })));
+    }
 }
