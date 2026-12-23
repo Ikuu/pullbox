@@ -5,7 +5,7 @@ section as its GitHub release notes, followed by
 `packaging/release-install.md`. Keep each entry on one line: GitHub shows
 line breaks in release notes as they are.
 
-## Unreleased
+## 0.12.1 – 2026-12-23
 
 ### Changes
 - Converting, compressing, saving metadata and editing pages show how far they've got with each comic, in Tidy Up and the status bar, not just how many comics are done. Saving to a network drive counts what has actually been sent

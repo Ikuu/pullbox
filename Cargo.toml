@@ -1,6 +1,6 @@
 [package]
 name = "pullbox"
-version = "0.12.0"
+version = "0.12.1"
 description = "Manage, tag and compress CBZ/CBR comic libraries"
 edition = "2024"
 rust-version = "1.95"
