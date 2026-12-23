@@ -5,6 +5,7 @@ use std::fs;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Mutex;
 
 use anyhow::{Context, Result};
 use image::{DynamicImage, GrayImage, ImageFormat, ImageReader};
@@ -56,8 +57,9 @@ enum Encoded {
 /// Each `avifenc` runs single-threaded since images are encoded concurrently.
 /// An image is only replaced when the AVIF version is smaller; failed or
 /// larger encodes keep the original. Returns the number of images replaced,
-/// or an error if there were failures and nothing was.
-pub fn encode_directory(dir: &Path, options: CompressOptions) -> Result<usize> {
+/// or an error if there were failures and nothing was. `progress` is told
+/// how much is done, from 0 to 1, after each image.
+pub fn encode_directory(dir: &Path, options: CompressOptions, progress: &(dyn Fn(f32) + Sync)) -> Result<usize> {
     let images: Vec<PathBuf> = WalkDir::new(dir)
         .into_iter()
         .collect::<Result<Vec<_>, _>>()?
@@ -78,10 +80,19 @@ pub fn encode_directory(dir: &Path, options: CompressOptions) -> Result<usize> {
         let workers = rayon::current_num_threads().clamp(1, 4);
         rayon::ThreadPoolBuilder::new().num_threads(workers).build()
     }).as_ref().map_err(|e| anyhow::anyhow!("starting AVIF workers: {e}"))?;
+    let to_encode = images.iter().filter(|src| counts[&src.with_extension("avif")] == 1).count();
+    // Locked while reporting, so that it only ever goes up.
+    let encoded = Mutex::new(0usize);
     let results: Vec<Encoded> = pool.install(|| images
         .par_iter()
         .filter(|src| counts[&src.with_extension("avif")] == 1)
-        .map(|src| encode_replacing(src, options))
+        .map(|src| {
+            let result = encode_replacing(src, options);
+            let mut encoded = encoded.lock().unwrap();
+            *encoded += 1;
+            progress(*encoded as f32 / to_encode as f32);
+            result
+        })
         .collect::<Result<_>>())?;
 
     let replaced = results.iter().filter(|r| **r == Encoded::Replaced).count();
@@ -217,7 +228,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         crate::util::write_test_page(&dir.path().join("001.jpg"), 600, 900);
         image::open(dir.path().join("001.jpg")).unwrap().save(dir.path().join("001.png")).unwrap();
-        assert_eq!(encode_directory(dir.path(), CompressOptions::default()).unwrap(), 0);
+        assert_eq!(encode_directory(dir.path(), CompressOptions::default(), &|_| {}).unwrap(), 0);
         for name in ["001.jpg", "001.png"] {
             assert!(dir.path().join(name).is_file());
         }
@@ -230,7 +241,7 @@ mod tests {
         for name in ["001.bmp", "002.tif", "003.tiff"] {
             page(|v| Rgb([v, v / 2, 255 - v])).save(dir.path().join(name)).unwrap();
         }
-        assert_eq!(encode_directory(dir.path(), CompressOptions::default()).unwrap(), 3);
+        assert_eq!(encode_directory(dir.path(), CompressOptions::default(), &|_| {}).unwrap(), 3);
         let mut left: Vec<_> = fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
         left.sort();
         assert_eq!(left, ["001.avif", "002.avif", "003.avif"]);
@@ -241,11 +252,11 @@ mod tests {
     fn reports_pages_that_cannot_be_encoded() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("001.jpg"), "not a jpeg").unwrap();
-        let error = encode_directory(dir.path(), CompressOptions::default()).unwrap_err().to_string();
+        let error = encode_directory(dir.path(), CompressOptions::default(), &|_| {}).unwrap_err().to_string();
         assert!(error.contains("1 of 1 pages") && error.contains("001.jpg"), "{error}");
         // With a good page beside it, that one is still compressed.
         crate::util::write_test_page(&dir.path().join("002.jpg"), 600, 900);
-        assert_eq!(encode_directory(dir.path(), CompressOptions::default()).unwrap(), 1);
+        assert_eq!(encode_directory(dir.path(), CompressOptions::default(), &|_| {}).unwrap(), 1);
         assert!(dir.path().join("001.jpg").is_file());
     }
 

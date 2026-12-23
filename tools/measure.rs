@@ -103,14 +103,14 @@ fn measure_pullbox() -> Result<()> {
     };
     measure("Rewrite 8 pages", 7, || {
         fs::copy(&fixture, &path)?;
-        convert::rewrite_cbz_with(&path, &rewrite, discard_fixture)?;
+        convert::rewrite_cbz_with(&path, &rewrite, discard_fixture, &|_, _| {})?;
         assert_eq!(archive::page_names(&path)?.len(), 8);
         Ok(())
     })?;
     let sampler = EncoderSampler::start();
     measure("AVIF 8 pages", 3, || {
         fs::copy(&fixture, &path)?;
-        convert::compress_avif_with(&path, CompressOptions::default(), discard_fixture)?;
+        convert::compress_avif_with(&path, CompressOptions::default(), discard_fixture, &|_, _| {})?;
         assert_eq!(archive::page_names(&path)?.len(), 8);
         assert!(fs::metadata(&path)?.len() < fs::metadata(&fixture)?.len());
         Ok(())

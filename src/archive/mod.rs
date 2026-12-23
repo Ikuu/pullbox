@@ -174,9 +174,10 @@ pub fn read_comic_info(path: &Path) -> Result<ComicInfo> {
 }
 
 /// Replaces the archive's ComicInfo.xml. Only CBZ archives can be written.
-pub fn write_comic_info(path: &Path, info: &ComicInfo) -> Result<()> {
+/// `progress` is told how much is done, from 0 to 1.
+pub fn write_comic_info(path: &Path, info: &ComicInfo, progress: &dyn Fn(f32)) -> Result<()> {
     match Format::detect(path)? {
-        Format::Cbz => cbz::write_comic_info(path, &info.to_xml()),
+        Format::Cbz => cbz::write_comic_info(path, &info.to_xml(), progress),
         Format::Cbr => bail!("CBR archives are read-only; convert to CBZ first"),
     }
 }
@@ -189,11 +190,12 @@ pub fn read_cover(path: &Path) -> Result<Option<Vec<u8>>> {
     }
 }
 
-/// Extracts every entry of the archive into `dest`.
-pub fn extract_all(path: &Path, dest: &Path) -> Result<()> {
+/// Extracts every entry of the archive into `dest`. `progress` is told how
+/// much is done, from 0 to 1.
+pub fn extract_all(path: &Path, dest: &Path, progress: &dyn Fn(f32)) -> Result<()> {
     match Format::detect(path)? {
-        Format::Cbz => cbz::extract_all(path, dest),
-        Format::Cbr => cbr::extract_all(path, dest),
+        Format::Cbz => cbz::extract_all(path, dest, progress),
+        Format::Cbr => cbr::extract_all(path, dest, progress),
     }
 }
 

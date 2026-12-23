@@ -11,6 +11,7 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use super::{Pages, cover_entry, is_comicinfo_entry, sorted_pages};
 use crate::comicinfo;
+use crate::convert::SavingFile;
 
 /// The names of an archive's entries, folders included.
 pub(crate) fn entry_names<R: Read + Seek>(archive: &ZipArchive<R>) -> zip::result::ZipResult<Vec<String>> {
@@ -74,9 +75,10 @@ impl Reader {
 /// Extracts the whole archive into `dest`. One with links, or paths that lead
 /// elsewhere (absolute, or escaping via `..`), is refused: comics have no use
 /// for them, and they could have files outside `dest` read or overwritten.
-pub fn extract_all(path: &Path, dest: &Path) -> Result<()> {
+pub fn extract_all(path: &Path, dest: &Path, progress: &dyn Fn(f32)) -> Result<()> {
     let mut archive = ZipArchive::new(BufReader::new(File::open(path)?)).context("not a valid zip archive")?;
-    for i in 0..archive.len() {
+    let count = archive.len();
+    for i in 0..count {
         let mut entry = archive.by_index(i)?;
         let target = match entry.enclosed_name() {
             Some(name) if !entry.is_symlink() => dest.join(name),
@@ -90,13 +92,14 @@ pub fn extract_all(path: &Path, dest: &Path) -> Result<()> {
             std::fs::create_dir_all(parent)?;
         }
         std::io::copy(&mut entry, &mut File::create(&target)?)?;
+        progress((i + 1) as f32 / count as f32);
     }
     Ok(())
 }
 
 /// Writes every file under `dir` into `out` as a new CBZ, sorted by path.
 /// Entries are stored uncompressed: images are already compressed.
-pub fn pack_directory(dir: &Path, out: &mut File) -> Result<()> {
+pub fn pack_directory(dir: &Path, out: impl Write + Seek) -> Result<()> {
     let mut files: Vec<_> = walkdir::WalkDir::new(dir)
         .into_iter()
         .collect::<Result<Vec<_>, _>>()?
@@ -126,7 +129,7 @@ pub fn pack_directory(dir: &Path, out: &mut File) -> Result<()> {
 
 /// Rewrites the archive with a new ComicInfo.xml. Other entries are copied
 /// without recompression, and the original is replaced atomically.
-pub fn write_comic_info(path: &Path, xml: &str) -> Result<()> {
+pub fn write_comic_info(path: &Path, xml: &str, progress: &dyn Fn(f32)) -> Result<()> {
     roxmltree::Document::parse(xml).context("invalid generated ComicInfo.xml")?;
     let original = File::open(path)?;
     let metadata = original.metadata()?;
@@ -137,7 +140,7 @@ pub fn write_comic_info(path: &Path, xml: &str) -> Result<()> {
     let dir = path.parent().context("archive has no parent directory")?;
     let mut temp = tempfile::Builder::new().prefix(".pullbox-").tempfile_in(dir)?;
     {
-        let mut writer = ZipWriter::new(BufWriter::new(temp.as_file_mut()));
+        let mut writer = ZipWriter::new(BufWriter::new(SavingFile::new(temp.as_file_mut(), metadata.len(), progress)));
         for i in 0..archive.len() {
             let entry = archive.by_index_raw(i)?;
             if !is_comicinfo_entry(&entry.name()?) {
@@ -184,7 +187,7 @@ mod tests {
         make_cbz(&path, Some("<ComicInfo><Series>Old</Series></ComicInfo>"));
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
 
-        write_comic_info(&path, "<ComicInfo><Series>New</Series></ComicInfo>").unwrap();
+        write_comic_info(&path, "<ComicInfo><Series>New</Series></ComicInfo>", &|_| {}).unwrap();
 
         let (pages, xml) = read_summary(&path).unwrap();
         assert_eq!(pages, Pages { total: 2, recompressible: 2 });
@@ -206,7 +209,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.cbz");
         make_cbz(&path, None);
-        write_comic_info(&path, "<ComicInfo><Series>Added</Series></ComicInfo>").unwrap();
+        write_comic_info(&path, "<ComicInfo><Series>Added</Series></ComicInfo>", &|_| {}).unwrap();
         assert!(comicinfo::decode(&read_summary(&path).unwrap().1.unwrap()).unwrap().contains("Added"));
     }
 
@@ -225,7 +228,7 @@ mod tests {
         writer.start_file("pages/002.jpg", options).unwrap();
         writer.finish().unwrap();
 
-        let error = extract_all(&path, &dest).unwrap_err().to_string();
+        let error = extract_all(&path, &dest, &|_| {}).unwrap_err().to_string();
         assert_eq!(error, "unsafe entry in archive: pages");
         assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0, "written through a link");
         assert!(!dest.join("pages").is_symlink());

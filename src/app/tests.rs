@@ -82,7 +82,7 @@ fn stopping_during_the_last_comic_stops_tidy_up() {
 
     let (started, starts) = std::sync::mpsc::channel();
     let (finish, finishes) = std::sync::mpsc::channel::<()>();
-    app.start_job(&ctx, JobKind::ConvertToCbz, comics, move |path| {
+    app.start_job(&ctx, JobKind::ConvertToCbz, comics, move |path, _| {
         started.send(())?;
         finishes.recv()?;
         Ok(ComicRecord::from_summary(

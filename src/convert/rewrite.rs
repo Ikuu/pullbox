@@ -5,7 +5,7 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -26,7 +26,7 @@ pub struct Rewrite {
 
 /// Writes `path`, rewritten, to `out`. ComicInfo.xml's page list and page
 /// count are kept in step.
-pub(super) fn write(path: &Path, rewrite: &Rewrite, out: &mut File) -> Result<()> {
+pub(super) fn write(path: &Path, rewrite: &Rewrite, out: impl Write + Seek) -> Result<()> {
     let mut archive = ZipArchive::new(BufReader::new(File::open(path)?)).context("not a valid zip archive")?;
     let names = entry_names(&archive)?;
     let pages = sorted_pages(names.iter().map(String::as_str));

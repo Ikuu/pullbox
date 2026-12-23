@@ -13,6 +13,7 @@ use super::{
     AniListDialog, BadPagesDialog, BadPagesOutcome, ComicVineDialog, DetailsOutcome, DetailsReview, LookupDialog, MetronFillDialog,
     MetronFillOutcome, ScrapeOutcome, progress_bar,
 };
+use crate::convert::Stage;
 use crate::settings::TidySteps;
 use crate::theme;
 use crate::tidy::{self, Needs, Step, StepState, TidyRun};
@@ -58,6 +59,8 @@ pub struct JobStatus<'a> {
     pub done: usize,
     pub total: usize,
     pub current: &'a str,
+    /// What's being done to the current comic, and how much of it is done.
+    pub comic: Option<(Stage, f32)>,
     pub cancelling: bool,
 }
 
@@ -293,10 +296,23 @@ fn working_page(ui: &mut egui::Ui, step: Option<Step>, job: Option<JobStatus>) -
     let mut action = None;
     match &job {
         Some(job) => {
-            progress_bar(ui, ui.available_width().min(520.0), fraction(job.done, job.total), &format!("{} {}/{}", job.title, job.done, job.total));
+            let width = ui.available_width().min(520.0);
+            let comic = job.comic.map(|(stage, done)| (done, comic_progress(stage, done)));
+            // With only one comic, its progress is the job's.
+            let text = match &comic {
+                Some((_, text)) if job.total == 1 => text.clone(),
+                _ => format!("{} {}/{}", job.title, job.done, job.total),
+            };
+            progress_bar(ui, width, job_fraction(job.done, job.total, job.comic), &text);
             ui.add_space(4.0);
             let current = if job.cancelling { "Stopping after the current comic…" } else { job.current };
             ui.add(egui::Label::new(RichText::new(current).weak()).truncate());
+            if let Some((done, text)) = comic
+                && job.total > 1
+            {
+                ui.add_space(4.0);
+                progress_bar(ui, width, done, &text);
+            }
         }
         None => {
             ui.spinner();
@@ -373,6 +389,27 @@ fn title_count(n: usize) -> String {
     if n == 1 { "1 Comic".to_owned() } else { format!("{n} Comics") }
 }
 
-fn fraction(done: usize, total: usize) -> f32 {
-    if total == 0 { 0.0 } else { done as f32 / total as f32 }
+/// How much of a job is done, counting what's been done to the current comic.
+pub fn job_fraction(done: usize, total: usize, comic: Option<(Stage, f32)>) -> f32 {
+    if total == 0 { 0.0 } else { (done as f32 + comic.map_or(0.0, |(_, done)| done)) / total as f32 }
+}
+
+/// "Unpacking 23%": what's being done, and how much of the whole comic is
+/// done. Only says 100% once it is.
+pub fn comic_progress(stage: Stage, done: f32) -> String {
+    format!("{} {}%", stage.title(), (done * 100.0) as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_counts_the_current_comic() {
+        assert_eq!(job_fraction(0, 1, Some((Stage::Saving, 0.5))), 0.5);
+        assert_eq!(job_fraction(1, 4, Some((Stage::Compressing, 0.5))), 0.375);
+        assert_eq!(job_fraction(1, 4, None), 0.25);
+        assert_eq!(job_fraction(0, 0, None), 0.0);
+        assert_eq!(comic_progress(Stage::Unpacking, 0.239), "Unpacking 23%");
+    }
 }

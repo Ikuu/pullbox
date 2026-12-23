@@ -34,11 +34,12 @@ impl PullboxApp {
             done: job.done,
             total: job.total,
             current: &job.current,
+            comic: job.comic,
             cancelling: job.handle.is_cancelling(),
         });
         let reading = self.reading.as_ref().filter(|r| r.purpose == ReadFor::TidyUp).map(|reading| {
             let (done, total) = reading.progress();
-            TidyJobStatus { title: "Reading details", done, total, current: "", cancelling: false }
+            TidyJobStatus { title: "Reading details", done, total, current: "", comic: None, cancelling: false }
         });
         let action = window.show(ctx, &self.settings.tidy, job.or(reading));
         // Saved straight away: ignoring a publisher isn't undone by stopping.
@@ -156,7 +157,7 @@ impl PullboxApp {
                 if targets.is_empty() {
                     return Err("they're all CBZs".into());
                 }
-                let work = |path: &Path| ComicRecord::load(&convert::convert_to_cbz(path)?);
+                let work = |path: &Path, progress: convert::Progress| ComicRecord::load(&convert::convert_to_cbz(path, progress)?);
                 self.start_job(ctx, JobKind::ConvertToCbz, targets, work);
                 TidyView::Working
             }
@@ -217,7 +218,7 @@ impl PullboxApp {
                 }
                 convert::check_avifenc().map_err(|e| format!("{e:#}"))?;
                 let options = self.settings.tidy.compress_options;
-                let work = move |path: &Path| ComicRecord::load(&convert::compress_avif(path, options)?);
+                let work = move |path: &Path, progress: convert::Progress| ComicRecord::load(&convert::compress_avif(path, options, progress)?);
                 self.start_job(ctx, JobKind::CompressAvif, targets, work);
                 TidyView::Working
             }

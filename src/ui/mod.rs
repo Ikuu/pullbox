@@ -57,7 +57,7 @@ pub use settings_dialog::{SettingsDialog, SettingsOutcome};
 pub use stats_dialog::StatsDialog;
 pub use story_arcs_dialog::{ArcsOutcome, StoryArcsDialog};
 pub use tidy_details::{DetailsItem, DetailsOutcome, DetailsReview};
-pub use tidy_window::{JobStatus as TidyJobStatus, TidyAction, TidyView, TidyWindow};
+pub use tidy_window::{JobStatus as TidyJobStatus, comic_progress, job_fraction, TidyAction, TidyView, TidyWindow};
 pub use toasts::{ToastKind, Toasts};
 pub use comicvine_dialog::{ComicVineDialog, Target as ComicVineTarget};
 pub use lookup_dialog::{FieldValues, LookupDialog, ScrapeOutcome};

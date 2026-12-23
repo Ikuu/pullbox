@@ -133,7 +133,9 @@ impl PullboxApp {
                     job.done = done;
                     job.total = total;
                     job.current = current;
+                    job.comic = None;
                 }
+                JobEvent::Comic { stage, done } => job.comic = Some((stage, done)),
                 JobEvent::Finished(result) => {
                     finished = Some(result);
                     break;
@@ -215,7 +217,7 @@ impl PullboxApp {
 
     pub(super) fn start_job<W>(&mut self, ctx: &egui::Context, kind: JobKind, paths: Vec<PathBuf>, work: W)
     where
-        W: Fn(&Path) -> Result<ComicRecord> + Send + 'static,
+        W: Fn(&Path, convert::Progress) -> Result<ComicRecord> + Send + 'static,
     {
         let ctx = ctx.clone();
         if self.scan.is_some() || self.job.is_some() {
@@ -226,6 +228,6 @@ impl PullboxApp {
         let handle = jobs::spawn(kind, self.db_path.clone(), paths, work, move || ctx.request_repaint());
         // Nothing else can start a job while Tidy Up runs.
         let tidy = self.tidy.as_ref().is_some_and(TidyWindow::is_running);
-        self.job = Some(JobProgress { handle, tidy, done: 0, total, current: String::new() });
+        self.job = Some(JobProgress { handle, tidy, done: 0, total, current: String::new(), comic: None });
     }
 }

@@ -35,7 +35,7 @@ use crate::ui::{
     LookupDialog, MetronAccess, MetronFillDialog, MetronFillOutcome, PageEditorOutcome, PullListOutcome, PullListView, QuitOutcome, Scope, ScrapeOutcome,
     ArcsOutcome, Selection, SeriesCheckDialog, SeriesCheckOutcome, SettingsDialog, SettingsOutcome, StatsDialog,
     StoryArcsDialog, DetailsItem, DetailsOutcome, DetailsReview, TidyAction, TidyJobStatus, TidyView, TidyWindow, ToastKind, Toasts,
-    TreeAction, comic_grid, progress_bar,
+    TreeAction, comic_grid, comic_progress, job_fraction, progress_bar,
     show_quit_dialog, widgets,
 };
 use crate::icons::{self, Tone};
@@ -138,6 +138,8 @@ struct JobProgress {
     done: usize,
     total: usize,
     current: String,
+    /// What's being done to the current comic, and how much of it is done.
+    comic: Option<(convert::Stage, f32)>,
 }
 
 impl PullboxApp {
@@ -628,10 +630,14 @@ impl PullboxApp {
                         job.handle.cancel();
                     }
                     let text = format!("{} {}/{}", job.handle.kind.title(), job.done, job.total);
-                    progress_bar(ui, 200.0, fraction(job.done, job.total), &text);
+                    progress_bar(ui, 200.0, job_fraction(job.done, job.total, job.comic), &text);
                     let cancel_text =
                         if self.quit_when_idle { "Quitting after current comic…" } else { "Cancelling after current comic…" };
-                    ui.label(if cancelling { cancel_text } else { &job.current });
+                    ui.label(match job.comic {
+                        _ if cancelling => cancel_text.to_owned(),
+                        Some((stage, done)) => format!("{} — {}", job.current, comic_progress(stage, done)),
+                        None => job.current.clone(),
+                    });
                 } else if let Some(scan) = &self.scan {
                     if scan.total == 0 {
                         // Still finding the comics; there's nothing to count yet.

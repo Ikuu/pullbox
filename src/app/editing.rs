@@ -43,14 +43,14 @@ impl PullboxApp {
     pub(super) fn save_info(&mut self, ctx: &egui::Context, edits: Vec<(PathBuf, FieldValues)>) {
         let targets = edits.iter().map(|(path, _)| path.clone()).collect();
         let edits: HashMap<PathBuf, FieldValues> = edits.into_iter().collect();
-        let work = move |path: &Path| {
+        let work = move |path: &Path, progress: convert::Progress| {
             let stamp = convert::version(path)?;
             let mut info = archive::read_comic_info(path)?;
             for (name, value) in edits.get(path).into_iter().flatten() {
                 info.set(name, value);
             }
             convert::check_version(path, stamp)?;
-            archive::write_comic_info(path, &info)?;
+            archive::write_comic_info(path, &info, &|done| progress(convert::Stage::Saving, done))?;
             ComicRecord::load(path)
         };
         self.start_job(ctx, JobKind::SaveInfo, targets, work);
@@ -266,7 +266,7 @@ impl PullboxApp {
             self.notify(ToastKind::Info, "Selected comics are already CBZ");
             return;
         }
-        let work = |path: &Path| ComicRecord::load(&convert::convert_to_cbz(path)?);
+        let work = |path: &Path, progress: convert::Progress| ComicRecord::load(&convert::convert_to_cbz(path, progress)?);
         self.start_job(ctx, JobKind::ConvertToCbz, targets, work);
     }
 
@@ -299,7 +299,7 @@ impl PullboxApp {
             Some(CompressOutcome::Start { targets, options }) => {
                 self.modals.pop();
                 self.compress_options = options;
-                let work = move |path: &Path| ComicRecord::load(&convert::compress_avif(path, options)?);
+                let work = move |path: &Path, progress: convert::Progress| ComicRecord::load(&convert::compress_avif(path, options, progress)?);
                 self.start_job(ctx, JobKind::CompressAvif, targets, work);
             }
             Some(CompressOutcome::Cancel) => {
@@ -333,9 +333,9 @@ impl PullboxApp {
                     return;
                 }
                 let rewrite = Rewrite { pages: Some(pages), remove_junk: false };
-                let work = move |path: &Path| {
+                let work = move |path: &Path, progress: convert::Progress| {
                     convert::check_version(path, stamp)?;
-                    ComicRecord::load(&convert::rewrite_cbz(path, &rewrite)?)
+                    ComicRecord::load(&convert::rewrite_cbz(path, &rewrite, progress)?)
                 };
                 self.start_job(ctx, JobKind::EditPages, vec![path], work);
             }
@@ -435,11 +435,11 @@ impl PullboxApp {
     pub(super) fn remove_bad_pages(&mut self, ctx: &egui::Context, removals: Vec<(PathBuf, (crate::library::FileStamp, Vec<String>))>) {
         let paths: Vec<PathBuf> = removals.iter().map(|(path, _)| path.clone()).collect();
         let kept: HashMap<_, _> = removals.into_iter().collect();
-        let work = move |path: &Path| {
+        let work = move |path: &Path, progress: convert::Progress| {
             let (stamp, names) = &kept[path];
             convert::check_version(path, *stamp)?;
             let pages = Some(names.clone());
-            ComicRecord::load(&convert::rewrite_cbz(path, &Rewrite { pages, remove_junk: false })?)
+            ComicRecord::load(&convert::rewrite_cbz(path, &Rewrite { pages, remove_junk: false }, progress)?)
         };
         self.start_job(ctx, JobKind::RemoveBadPages, paths, work);
     }

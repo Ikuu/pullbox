@@ -9,6 +9,7 @@ use std::thread;
 
 use anyhow::Result;
 
+use crate::convert::{Progress, Stage};
 use crate::library::{ComicRecord, Database};
 use crate::util::run_worker;
 
@@ -37,6 +38,9 @@ impl JobKind {
 
 pub enum JobEvent {
     Progress { done: usize, total: usize, current: String },
+    /// How much of the current comic is done, from 0 to 1. Not every kind
+    /// of job says.
+    Comic { stage: Stage, done: f32 },
     Finished(Result<JobReport>),
 }
 
@@ -73,13 +77,14 @@ impl JobHandle {
 
 /// Runs `work` for each path on a background thread.
 ///
-/// `work` returns the comic as it now exists on disk. If its path changed
+/// `work` is given somewhere to report how far it's got with the comic, and
+/// returns the comic as it now exists on disk. If its path changed
 /// (e.g. `.cbr` → `.cbz`), the old library entry is replaced. `notify` is
 /// called after each event so the UI can repaint.
 pub fn spawn<W, N>(kind: JobKind, db_path: PathBuf, paths: Vec<PathBuf>, work: W, notify: N) -> JobHandle
 where
-    W: Fn(&Path) -> Result<ComicRecord> + Send + 'static,
-    N: Fn() + Send + 'static,
+    W: Fn(&Path, Progress) -> Result<ComicRecord> + Send + 'static,
+    N: Fn() + Send + Sync + 'static,
 {
     let (tx, rx) = channel();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -91,6 +96,8 @@ where
             notify();
         };
         let progress = |done, current| send(JobEvent::Progress { done, total: paths.len(), current });
+        let comic_progress = |stage, done| send(JobEvent::Comic { stage, done });
+        let work = |path: &Path| work(path, &comic_progress);
         let result = run_worker(|| run(kind, &db_path, &paths, &work, &cancelled, &progress));
         send(JobEvent::Finished(result));
     });

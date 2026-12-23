@@ -68,7 +68,7 @@ impl PullboxApp {
                     return;
                 }
                 let rewrite = Rewrite { pages: None, remove_junk: true };
-                let work = move |path: &Path| ComicRecord::load(&convert::rewrite_cbz(path, &rewrite)?);
+                let work = move |path: &Path, progress: convert::Progress| ComicRecord::load(&convert::rewrite_cbz(path, &rewrite, progress)?);
                 self.start_job(ctx, JobKind::FixArchives, paths, work);
             }
             Some(HealthOutcome::Close) => self.health = None,

@@ -6,6 +6,7 @@
 //! temporary directory first; page edits copy entries across unchanged.
 
 mod avif;
+mod progress;
 mod rewrite;
 
 use std::fs;
@@ -14,10 +15,13 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 pub use avif::{CompressOptions, check_avifenc};
+pub(crate) use progress::SavingFile;
+pub use progress::{Progress, Stage};
 pub use rewrite::Rewrite;
 
 use crate::archive;
 use crate::library::{FileStamp, file_stamp};
+use progress::part;
 
 pub fn version(path: &Path) -> Result<FileStamp> {
     Ok(file_stamp(&fs::metadata(path)?))
@@ -36,29 +40,31 @@ fn move_to_trash(path: &Path) -> Result<()> {
 }
 
 /// Repacks `path` (any supported archive) as `<name>.cbz`. Returns the new path.
-pub fn convert_to_cbz(path: &Path) -> Result<PathBuf> {
-    convert_to_cbz_with(path, move_to_trash)
+pub fn convert_to_cbz(path: &Path, progress: Progress) -> Result<PathBuf> {
+    convert_to_cbz_with(path, move_to_trash, progress)
 }
 
 /// Re-encodes the pages of `path` as AVIF and saves it as `<name>.cbz`.
 /// Returns the new path, which is unchanged if there was nothing to compress.
-pub fn compress_avif(path: &Path, options: CompressOptions) -> Result<PathBuf> {
-    compress_avif_with(path, options, move_to_trash)
+pub fn compress_avif(path: &Path, options: CompressOptions, progress: Progress) -> Result<PathBuf> {
+    compress_avif_with(path, options, move_to_trash, progress)
 }
 
 /// Rewrites a CBZ with its pages reordered or removed, or without junk
 /// files. Returns the new path.
-pub fn rewrite_cbz(path: &Path, rewrite: &Rewrite) -> Result<PathBuf> {
-    rewrite_cbz_with(path, rewrite, move_to_trash)
+pub fn rewrite_cbz(path: &Path, rewrite: &Rewrite, progress: Progress) -> Result<PathBuf> {
+    rewrite_cbz_with(path, rewrite, move_to_trash, progress)
 }
 
-fn rewrite_cbz_with(path: &Path, rewrite: &Rewrite, dispose: Dispose) -> Result<PathBuf> {
+fn rewrite_cbz_with(path: &Path, rewrite: &Rewrite, dispose: Dispose, progress: Progress) -> Result<PathBuf> {
     let stamp = version(path)?;
     let pages = match &rewrite.pages {
         Some(names) => names.len(),
         None => archive::page_names(path)?.len(),
     };
-    replace_with(path, stamp, pages, dispose, |out| rewrite::write(path, rewrite, out))
+    let size = fs::metadata(path)?.len();
+    let saving = part(progress, Stage::Saving, 0.0, 1.0);
+    replace_with(path, stamp, pages, dispose, |out| rewrite::write(path, rewrite, SavingFile::new(out, size, &saving)))
 }
 
 /// Somewhere to unpack a comic. `/tmp` is often held in memory, which a few
@@ -74,24 +80,39 @@ fn work_dir() -> std::io::Result<tempfile::TempDir> {
     tempfile::tempdir()
 }
 
-fn convert_to_cbz_with(path: &Path, dispose: Dispose) -> Result<PathBuf> {
-    let stamp = version(path)?;
-    let pages = archive::read_summary(path)?.page_count as usize;
-    let work = work_dir()?;
-    archive::extract_all(path, work.path())?;
-    replace_with(path, stamp, pages, dispose, |out| archive::pack_directory(work.path(), out))
+/// The size of everything unpacked in `dir`.
+fn unpacked_size(dir: &Path) -> Result<u64> {
+    walkdir::WalkDir::new(dir).into_iter().try_fold(0, |total, entry| {
+        let metadata = entry?.metadata()?;
+        Ok(total + if metadata.is_file() { metadata.len() } else { 0 })
+    })
 }
 
-fn compress_avif_with(path: &Path, options: CompressOptions, dispose: Dispose) -> Result<PathBuf> {
+// Each stage's share of the work below is roughly how long it takes with
+// the library on a network drive, where reading and saving are slowest.
+
+fn convert_to_cbz_with(path: &Path, dispose: Dispose, progress: Progress) -> Result<PathBuf> {
     let stamp = version(path)?;
     let pages = archive::read_summary(path)?.page_count as usize;
     let work = work_dir()?;
-    archive::extract_all(path, work.path())?;
+    archive::extract_all(path, work.path(), &part(progress, Stage::Unpacking, 0.0, 0.4))?;
+    let size = unpacked_size(work.path())?;
+    let saving = part(progress, Stage::Saving, 0.4, 1.0);
+    replace_with(path, stamp, pages, dispose, |out| archive::pack_directory(work.path(), SavingFile::new(out, size, &saving)))
+}
 
-    if avif::encode_directory(work.path(), options)? == 0 {
+fn compress_avif_with(path: &Path, options: CompressOptions, dispose: Dispose, progress: Progress) -> Result<PathBuf> {
+    let stamp = version(path)?;
+    let pages = archive::read_summary(path)?.page_count as usize;
+    let work = work_dir()?;
+    archive::extract_all(path, work.path(), &part(progress, Stage::Unpacking, 0.0, 0.05))?;
+
+    if avif::encode_directory(work.path(), options, &part(progress, Stage::Compressing, 0.05, 0.95))? == 0 {
         return Ok(path.to_path_buf());
     }
-    replace_with(path, stamp, pages, dispose, |out| archive::pack_directory(work.path(), out))
+    let size = unpacked_size(work.path())?;
+    let saving = part(progress, Stage::Saving, 0.95, 1.0);
+    replace_with(path, stamp, pages, dispose, |out| archive::pack_directory(work.path(), SavingFile::new(out, size, &saving)))
 }
 
 /// Check the replacement and source before making any visible changes.
@@ -174,7 +195,7 @@ mod tests {
         let cbr = dir.path().join("Issue 1.cbr");
         make_comic(&cbr);
 
-        let cbz = convert_to_cbz_with(&cbr, delete).unwrap();
+        let cbz = convert_to_cbz_with(&cbr, delete, &|_, _| {}).unwrap();
         assert_eq!(cbz, dir.path().join("Issue 1.cbz"));
         assert!(!cbr.exists());
 
@@ -185,12 +206,29 @@ mod tests {
     }
 
     #[test]
+    fn says_how_far_a_conversion_has_got() {
+        let dir = tempfile::tempdir().unwrap();
+        let cbr = dir.path().join("a.cbr");
+        make_comic(&cbr);
+        let seen = std::sync::Mutex::new(Vec::new());
+        convert_to_cbz_with(&cbr, delete, &|stage, done| seen.lock().unwrap().push((stage, done))).unwrap();
+        // The start, each of the four files unpacked, then saving, which is
+        // over before there's any more to say about something this small.
+        let expected = [(Stage::Unpacking, 0.0), (Stage::Unpacking, 0.1), (Stage::Unpacking, 0.2), (Stage::Unpacking, 0.3), (Stage::Unpacking, 0.4), (Stage::Saving, 0.4)];
+        let seen = seen.into_inner().unwrap();
+        assert_eq!(seen.len(), expected.len(), "{seen:?}");
+        for (seen, expected) in seen.iter().zip(&expected) {
+            assert!(seen.0 == expected.0 && (seen.1 - expected.1).abs() < 0.001, "{seen:?} should be {expected:?}");
+        }
+    }
+
+    #[test]
     fn refuses_to_overwrite_existing_cbz() {
         let dir = tempfile::tempdir().unwrap();
         let cbr = dir.path().join("a.cbr");
         make_comic(&cbr);
         fs::write(dir.path().join("a.cbz"), "existing").unwrap();
-        assert!(convert_to_cbz_with(&cbr, delete).is_err());
+        assert!(convert_to_cbz_with(&cbr, delete, &|_, _| {}).is_err());
         assert!(cbr.exists(), "original must survive a failed conversion");
         assert_eq!(fs::read(dir.path().join("a.cbz")).unwrap(), b"existing");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2, "no temp files left behind");
@@ -202,7 +240,7 @@ mod tests {
         let cbr = dir.path().join("a.cbr");
         make_comic(&cbr);
         let fail = |_: &Path| -> Result<()> { anyhow::bail!("no trash") };
-        assert!(convert_to_cbz_with(&cbr, fail).is_err());
+        assert!(convert_to_cbz_with(&cbr, fail, &|_, _| {}).is_err());
         assert!(cbr.exists());
         assert!(!dir.path().join("a.cbz").exists(), "the new copy must be removed");
     }
@@ -214,7 +252,7 @@ mod tests {
         make_comic(&cbz);
         let original = fs::read(&cbz).unwrap();
         let rewrite = Rewrite { pages: Some(vec!["001.jpg".into()]), remove_junk: false };
-        assert!(rewrite_cbz_with(&cbz, &rewrite, |_| anyhow::bail!("no trash")).is_err());
+        assert!(rewrite_cbz_with(&cbz, &rewrite, |_| anyhow::bail!("no trash"), &|_, _| {}).is_err());
         assert_eq!(fs::read(&cbz).unwrap(), original);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
@@ -239,7 +277,7 @@ mod tests {
         let cbz = dir.path().join("a.cbz");
         make_comic(&cbz);
         let rewrite = Rewrite { pages: Some(vec!["003.jpg".to_owned(), "001.jpg".to_owned()]), remove_junk: false };
-        assert_eq!(rewrite_cbz_with(&cbz, &rewrite, delete).unwrap(), cbz);
+        assert_eq!(rewrite_cbz_with(&cbz, &rewrite, delete, &|_, _| {}).unwrap(), cbz);
         assert_eq!(read_summary(&cbz).unwrap().page_count, 2);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "no temp files left behind");
     }
@@ -252,7 +290,13 @@ mod tests {
         make_comic(&cbz);
         let before = fs::metadata(&cbz).unwrap().len();
 
-        let out = compress_avif_with(&cbz, CompressOptions::default(), delete).unwrap();
+        let seen = std::sync::Mutex::new(Vec::new());
+        let progress = |stage, done| seen.lock().unwrap().push((stage, done));
+        let out = compress_avif_with(&cbz, CompressOptions::default(), delete, &progress).unwrap();
+        let seen = seen.into_inner().unwrap();
+        assert!(seen.is_sorted_by(|a, b| a.1 <= b.1), "{seen:?}");
+        // The start of the stage, then each of the three pages.
+        assert_eq!(seen.iter().filter(|(stage, _)| *stage == Stage::Compressing).count(), 4, "{seen:?}");
         assert_eq!(out, cbz);
         let after = fs::metadata(&cbz).unwrap().len();
         assert!(after < before, "{after} should be smaller than {before}");
