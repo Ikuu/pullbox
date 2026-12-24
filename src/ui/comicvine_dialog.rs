@@ -608,4 +608,31 @@ mod tests {
         click(&mut dialog, &ctx, "#2 — Vol. 2 (2026)");
         assert!(matches!(requests.try_recv(), Ok(Request::PickIssue { issue_id: 2, .. })));
     }
+
+    #[test]
+    fn fills_tidy_ups_window() {
+        for matched in [true, false] {
+            let ctx = context();
+            let (mut dialog, _requests, events) = dialog("1");
+            let event = if matched { Event::Matched { target: 0, volume: volume(), issue: issue(1) } } else { Event::NoMatch { target: 0 } };
+            events.send(event).unwrap();
+            for size in [egui::vec2(1100.0, 830.0), egui::vec2(700.0, 420.0)] {
+                let mut left = 0.0;
+                // The preview's height is measured as it's drawn.
+                for _ in 0..4 {
+                    let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 1000.0)));
+                    let mut output = ctx.run_ui(egui::RawInput { screen_rect, ..Default::default() }, |ui| {
+                        let top = ui.cursor().top();
+                        ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| {
+                            ui.set_width(size.x);
+                            dialog.contents(ui, size);
+                            left = size.y - (ui.min_rect().bottom() - top);
+                        });
+                    });
+                    output.textures_delta.clear();
+                }
+                assert!((0.0..10.0).contains(&left), "{left} points left below the buttons, matched: {matched}, {size:?}");
+            }
+        }
+    }
 }

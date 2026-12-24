@@ -62,8 +62,10 @@ pub struct Sizes {
 }
 
 impl Sizes {
-    /// Room for the title, separators and footer buttons.
+    /// Room for the title, separators and footer buttons, and around the dialog.
     const CHROME_HEIGHT: f32 = 150.0;
+    /// Room for the separator and buttons below, in Tidy Up's window.
+    const FOOTER_HEIGHT: f32 = 44.0;
     /// Tall enough for a match preview and a page of results; any taller and
     /// the results list just grows.
     const MAX_BODY_HEIGHT: f32 = 640.0;
@@ -78,8 +80,9 @@ impl Sizes {
         }
     }
 
-    fn for_area(size: Vec2) -> Self {
-        Self { width: size.x, body_height: (size.y - Self::CHROME_HEIGHT).max(200.0) }
+    /// To fill `size` of Tidy Up's window, `header` of whose height is taken.
+    fn for_area(size: Vec2, header: f32) -> Self {
+        Self { width: size.x, body_height: (size.y - header - Self::FOOTER_HEIGHT).max(200.0) }
     }
 
     fn list_width(self) -> f32 {
@@ -139,7 +142,9 @@ pub trait LookupDialog {
         let sizes = Sizes::for_screen(ctx.content_rect());
         let modal = egui::Modal::new(egui::Id::new((Self::SOURCE, "dialog"))).show(ctx, |ui| {
             ui.set_width(sizes.width);
-            self.layout(ui, sizes)
+            self.header(ui);
+            self.body(ui, sizes);
+            self.footer(ui)
         });
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             return Some(ScrapeOutcome::Cancel);
@@ -149,10 +154,18 @@ pub trait LookupDialog {
 
     /// The dialog's contents, filling `size` of Tidy Up's window.
     fn contents(&mut self, ui: &mut Ui, size: Vec2) -> Option<ScrapeOutcome> {
-        self.layout(ui, Sizes::for_area(size))
+        let top = ui.cursor().top();
+        self.header(ui);
+        let sizes = Sizes::for_area(size, ui.cursor().top() - top);
+        ui.scope(|ui| {
+            // Keeps the footer at the bottom however little there is to show.
+            ui.set_min_height(sizes.body_height);
+            self.body(ui, sizes);
+        });
+        self.footer(ui)
     }
 
-    fn layout(&mut self, ui: &mut Ui, sizes: Sizes) -> Option<ScrapeOutcome> {
+    fn header(&mut self, ui: &mut Ui) {
         self.receive_events();
         ui.horizontal(|ui| {
             let rows = self.rows();
@@ -163,6 +176,9 @@ pub trait LookupDialog {
             }
         });
         ui.separator();
+    }
+
+    fn body(&mut self, ui: &mut Ui, sizes: Sizes) {
         ui.horizontal_top(|ui| {
             ui.set_max_height(sizes.body_height);
             let selected = self.frame().selected;
@@ -194,11 +210,10 @@ pub trait LookupDialog {
                     });
                 });
         });
-        ui.separator();
-        self.footer(ui)
     }
 
     fn footer(&mut self, ui: &mut Ui) -> Option<ScrapeOutcome> {
+        ui.separator();
         let mut outcome = None;
         let count = applied(&self.rows());
         let (apply_label, tidy) = (self.frame().apply_label, self.frame().tidy);
