@@ -397,24 +397,36 @@ impl PullboxApp {
         }
     }
 
-    /// Looks for bad pages in the comics in `folder` (and its subfolders),
-    /// or the whole library.
+    /// Opens the bad page list. With a `folder`, looks for bad pages in the
+    /// comics in it (and its subfolders). For the whole library that can
+    /// take a long time, so only what's known already is shown until it's asked for.
     pub(super) fn open_bad_pages(&mut self, ctx: &egui::Context, folder: Option<PathBuf>) {
         let known = match self.db.bad_pages() {
             Ok(known) => known,
             Err(e) => return self.report_error(Err(e)),
         };
         let comics = self.comics_under(folder.as_deref()).into_iter().map(|c| (c.path, c.format)).collect();
-        self.bad_pages = Some(BadPagesDialog::new(scope_label(folder.as_deref()), comics, known, self.db_path.clone(), ctx));
+        let check = if folder.is_some() { Check::All } else { Check::Known };
+        let dialog = BadPagesDialog::new(scope_label(folder.as_deref()), comics, known, check, self.db_path.clone(), ctx);
+        self.bad_pages = Some(dialog.following(folder));
     }
 
     pub(super) fn show_bad_pages(&mut self, ctx: &egui::Context) {
         let Some(dialog) = &mut self.bad_pages else { return };
-        match dialog.show(ctx) {
+        let removing = self.job.as_ref().filter(|job| job.is_bad_page_removal());
+        match dialog.show(ctx, removing.map(JobProgress::status)) {
+            Some(BadPagesOutcome::StopRemoving) => {
+                if let Some(job) = removing {
+                    job.handle.cancel();
+                }
+            }
             Some(BadPagesOutcome::Show(path)) => self.show_comic(&path),
             Some(BadPagesOutcome::EditPages(path)) => self.open_page_editor(ctx, &path, true),
             Some(BadPagesOutcome::Remove(removals)) => {
                 if self.job_running() {
+                    if let Some(dialog) = &mut self.bad_pages {
+                        dialog.removal_ended(None, ctx);
+                    }
                     return;
                 }
                 self.remove_bad_pages(ctx, removals);
@@ -435,11 +447,17 @@ impl PullboxApp {
     pub(super) fn remove_bad_pages(&mut self, ctx: &egui::Context, removals: Vec<(PathBuf, (crate::library::FileStamp, Vec<String>))>) {
         let paths: Vec<PathBuf> = removals.iter().map(|(path, _)| path.clone()).collect();
         let kept: HashMap<_, _> = removals.into_iter().collect();
+        let db = Database::open(&self.db_path).ok();
         let work = move |path: &Path, progress: convert::Progress| {
             let (stamp, names) = &kept[path];
             convert::check_version(path, *stamp)?;
             let pages = Some(names.clone());
-            ComicRecord::load(&convert::rewrite_cbz(path, &Rewrite { pages, remove_junk: false }, progress)?)
+            let record = ComicRecord::load(&convert::rewrite_cbz(path, &Rewrite { pages, remove_junk: false }, progress)?)?;
+            // Otherwise the comic would have to be checked for bad pages again.
+            if let Some(Err(e)) = db.as_ref().map(|db| db.keep_page_fingerprints(*stamp, &record, names)) {
+                eprintln!("page fingerprints: {}: {e:#}", path.display());
+            }
+            Ok(record)
         };
         self.start_job(ctx, JobKind::RemoveBadPages, paths, work);
     }

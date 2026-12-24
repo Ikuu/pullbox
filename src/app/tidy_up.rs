@@ -29,17 +29,10 @@ impl PullboxApp {
 
     pub(super) fn show_tidy(&mut self, ctx: &egui::Context) {
         let Some(window) = &mut self.tidy else { return };
-        let job = self.job.as_ref().filter(|job| job.tidy).map(|job| TidyJobStatus {
-            title: job.handle.kind.title(),
-            done: job.done,
-            total: job.total,
-            current: &job.current,
-            comic: job.comic,
-            cancelling: job.handle.is_cancelling(),
-        });
+        let job = self.job.as_ref().filter(|job| job.tidy).map(JobProgress::status);
         let reading = self.reading.as_ref().filter(|r| r.purpose == ReadFor::TidyUp).map(|reading| {
             let (done, total) = reading.progress();
-            TidyJobStatus { title: "Reading details", done, total, current: "", comic: None, cancelling: false }
+            JobStatus { title: "Reading details", done, total, current: "", comic: None, cancelling: false }
         });
         let action = window.show(ctx, &self.settings.tidy, job.or(reading));
         // Saved straight away: ignoring a publisher isn't undone by stopping.
@@ -109,7 +102,7 @@ impl PullboxApp {
                 BadPagesOutcome::MarkBad { pages, errors } => self.mark_bad_pages(ctx, pages, &errors),
                 BadPagesOutcome::Show(path) => self.show_comic(&path),
                 // Not offered in Tidy Up.
-                BadPagesOutcome::EditPages(_) | BadPagesOutcome::Forget(_) => {}
+                BadPagesOutcome::EditPages(_) | BadPagesOutcome::Forget(_) | BadPagesOutcome::StopRemoving => {}
             },
         }
     }
@@ -209,7 +202,8 @@ impl PullboxApp {
                     return Err("no CBZ comics, which pages can be removed from".into());
                 }
                 let known = self.db.bad_pages().map_err(|e| format!("couldn't read the bad page list: {e:#}"))?;
-                TidyView::BadPages(Box::new(BadPagesDialog::new("the comics being tidied".to_owned(), targets, known, self.db_path.clone(), ctx)))
+                let scope = "the comics being tidied".to_owned();
+                TidyView::BadPages(Box::new(BadPagesDialog::new(scope, targets, known, Check::All, self.db_path.clone(), ctx)))
             }
             Step::Compress => {
                 let targets: Vec<PathBuf> = comics.iter().filter(|c| !c.compressed).map(|c| c.path.clone()).collect();

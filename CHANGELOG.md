@@ -5,6 +5,24 @@ section as its GitHub release notes, followed by
 `packaging/release-install.md`. Keep each entry on one line: GitHub shows
 line breaks in release notes as they are.
 
+## Unreleased
+
+### Additions
+- Bad Pages has a tab with the bad page list as a grid of pictures, each with how many comics it's in. Click one to see just those comics
+- Removing bad pages shows its progress in the Bad Pages window, can be stopped there, and says what was done once it's finished
+
+### Changes
+- Bad Pages… in the Tools menu (was Find Bad Pages…) opens straight away with what's found in comics checked before, instead of checking the whole library each time. A button checks the rest, and can be stopped and carried on later. Find Bad Pages… on a folder still checks it straight away
+- Comics that bad pages are removed from no longer have to be checked for them again
+- The Bad Pages window keeps up with comics added to, renamed in and removed from the library while it's open
+- Tidy Up shows a step's progress in the middle of its window
+
+### Bug Fixes
+- The pictures on the bad page list line up, instead of each being lower than the last
+- Tidy Up's ComicVine and AniList steps fill its window, instead of leaving empty space below the buttons
+- Comics checked for bad pages before 0.9.0 don't have to be read again if they haven't changed
+- Comics whose bad pages couldn't be removed are listed again, instead of disappearing until the next check
+
 ## 0.12.1 – 2026-12-23
 
 ### Changes

@@ -206,7 +206,7 @@ impl PageEditor {
                 .add_enabled(selected > 0 && self.marking == 0, egui::Button::new("Mark as Bad"))
                 .on_hover_text(
                     "Remove the selected pages and add them to the bad page list, \
-                     so Find Bad Pages finds them in other comics",
+                     so they can be found in other comics",
                 )
                 .clicked()
             {

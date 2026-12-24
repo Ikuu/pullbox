@@ -4,7 +4,7 @@
 
 use egui::{Align2, Rect, Sense, TextStyle, vec2};
 
-const HEIGHT: f32 = 18.0;
+pub const HEIGHT: f32 = 18.0;
 
 /// `fraction` is from 0 to 1.
 pub fn progress_bar(ui: &mut egui::Ui, width: f32, fraction: f32, text: &str) -> egui::Response {

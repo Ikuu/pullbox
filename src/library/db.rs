@@ -379,6 +379,44 @@ mod tests {
         db.set_page_fingerprints(path, (100, 5), &fingerprints).unwrap();
         assert_eq!(db.page_fingerprints(path, (100, 5)).unwrap(), Some(fingerprints));
         assert_eq!(db.page_fingerprints(path, (101, 5)).unwrap(), None, "the comic has changed since");
+
+        // As older builds stored them, with the time in seconds.
+        let nanoseconds = 5_123_456_789;
+        assert!(db.page_fingerprints(path, (100, nanoseconds)).unwrap().is_some());
+        assert_eq!(db.page_fingerprints(path, (100, nanoseconds + 1_000_000_000)).unwrap(), None);
+        let summary = crate::archive::Summary { format: crate::archive::Format::Cbz, page_count: 1, recompressible_pages: 0, comic_info: None };
+        let mut db = db;
+        db.apply_changes(&[ComicRecord::from_summary(path.to_path_buf(), 100, nanoseconds, 0, summary)], &[]).unwrap();
+        let mut stamps = Vec::new();
+        db.each_page_fingerprints(|path, stamp, pages| {
+            stamps.push((path.to_path_buf(), stamp, pages.len()));
+            true
+        })
+        .unwrap();
+        assert_eq!(stamps, [(path.to_path_buf(), (100, nanoseconds), 1)], "with the time the library has");
+    }
+
+    #[test]
+    fn removing_pages_keeps_the_fingerprints_of_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("library.db")).unwrap();
+        let page = |name: &str| PageFingerprint { name: name.into(), fingerprint: Some(Fingerprint::of(&image::DynamicImage::new_rgb8(30, 45))) };
+        let path = Path::new("/comics/Saga 001.cbz");
+        let now = |modified, page_count| {
+            let summary = crate::archive::Summary { format: crate::archive::Format::Cbz, page_count, recompressible_pages: 0, comic_info: None };
+            ComicRecord::from_summary(path.to_path_buf(), 90, modified, 0, summary)
+        };
+        db.set_page_fingerprints(path, (100, 5), &[page("1.jpg"), page("2.jpg"), page("10.jpg")]).unwrap();
+
+        // Not what's in the comic now: a page more than was kept, or renumbered.
+        let kept = ["1.jpg", "10.jpg"].map(str::to_owned);
+        db.keep_page_fingerprints((100, 5), &now(6, 3), &kept).unwrap();
+        assert_eq!(db.page_fingerprints(path, (90, 6)).unwrap(), None);
+        db.keep_page_fingerprints((100, 5), &now(6, 2), &["10.jpg", "1.jpg"].map(str::to_owned)).unwrap();
+        assert_eq!(db.page_fingerprints(path, (90, 6)).unwrap(), None);
+
+        db.keep_page_fingerprints((100, 5), &now(6, 2), &kept).unwrap();
+        assert_eq!(db.page_fingerprints(path, (90, 6)).unwrap(), Some(vec![page("1.jpg"), page("10.jpg")]));
     }
 
     #[test]

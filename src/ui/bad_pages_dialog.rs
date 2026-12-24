@@ -1,8 +1,8 @@
-//! The Find Bad Pages window: looks through comics for pages that look like
-//! ones on the bad page list (scanner credits, adverts), and keeps the list.
-//! It isn't modal, so comics it lists can be opened in the library while it
-//! stays up. Every page found is ticked; untick one that isn't really bad
-//! to keep it.
+//! The Bad Pages window: keeps the bad page list, and looks through comics
+//! for pages that look like ones on it (scanner credits, adverts). It isn't
+//! modal, so comics it lists can be opened in the library while it stays
+//! up. Every page found is ticked; untick one that isn't really bad to keep
+//! it.
 //!
 //! Tidy Up uses it too, for just the comics being tidied, shown as a review
 //! instead: every comic is listed, and the one picked shows all its pages,
@@ -11,9 +11,11 @@
 //!
 //! Every page has to be decoded to be fingerprinted, which takes a while, so
 //! fingerprints are kept in the library database until their comic changes.
-//! Checking again, or after adding to the list, only reads new comics.
+//! Checking again, or after adding to the list, only reads new comics, and
+//! the window opens with what's found in comics checked before, reading none.
 
 mod selection;
+mod window;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -25,7 +27,7 @@ use egui::{RichText, Sense, Vec2, vec2};
 use rayon::prelude::*;
 
 use super::page_tiles::{self, Marked, PageImages, PagePicks, TILE_GAP, TileLook};
-use super::widgets::{loading, section, window_header};
+use super::widgets::loading;
 use crate::archive::{self, Format};
 use crate::bad_pages::{self, BadPage, NewBadPage, PageFingerprint};
 use crate::library::{ComicRecord, Database, FileStamp, file_stamp};
@@ -35,10 +37,6 @@ use crate::util::{natural_cmp, run_worker};
 /// Most comics fingerprinted at once. Decoding pages is the slow part, but
 /// the library is often on a network share, where many reads just queue up.
 const MAX_PARALLEL: usize = 8;
-
-/// A bad page's picture in the list, and beside each page found.
-const LIST_TILE: egui::Vec2 = vec2(60.0, 90.0);
-const MATCH_TILE: egui::Vec2 = vec2(20.0, 30.0);
 
 /// Tidy Up's review: the width of the list of comics, and most the preview
 /// of a page takes.
@@ -53,6 +51,8 @@ pub enum BadPagesOutcome {
     EditPages(PathBuf),
     /// Rewrite these comics keeping only these pages.
     Remove(Vec<(PathBuf, (FileStamp, Vec<String>))>),
+    /// Stop removing pages, after the current comic.
+    StopRemoving,
     /// Tidy Up: go on without removing anything.
     Continue,
     /// Take this page off the bad page list.
@@ -60,6 +60,31 @@ pub enum BadPagesOutcome {
     /// Add these pages to the bad page list. `errors` says which pages
     /// couldn't be added, and why.
     MarkBad { pages: Vec<NewBadPage>, errors: Vec<String> },
+}
+
+/// Which comics are looked through.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Check {
+    /// Every comic, reading the ones that haven't been checked before.
+    All,
+    /// Only ones checked before, whose fingerprints are in the database. No
+    /// comics are read until the user asks for the rest to be checked.
+    Known,
+}
+
+/// What removing bad pages did.
+#[derive(Clone, Copy)]
+pub struct Removed {
+    pub comics: usize,
+    pub failed: usize,
+    pub stopped: bool,
+}
+
+/// What the window shows.
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Found,
+    List,
 }
 
 struct Scanned {
@@ -75,8 +100,13 @@ struct Finding {
     pages: Vec<(usize, i64)>,
 }
 
+/// A comic, and its fingerprints or why it can't be read. By path, as `comics`
+/// can change while they're looked through.
+type ScanResult = (PathBuf, Result<Scanned, String>);
+
 struct Run {
-    results: Receiver<(usize, Result<Scanned, String>)>,
+    check: Check,
+    results: Receiver<ScanResult>,
     stop: Arc<AtomicBool>,
 }
 
@@ -85,17 +115,30 @@ pub struct BadPagesDialog {
     scope: String,
     /// The CBZs being checked.
     comics: Vec<PathBuf>,
+    /// The index of each of `comics`.
+    indices: HashMap<PathBuf, usize>,
+    /// Keep `comics` as the library's are, or those in this folder, as it
+    /// changes. Tidy Up's stay as picked.
+    follows: Option<Option<PathBuf>>,
+    /// Comics were added, whose fingerprints the database may have.
+    recall: bool,
     /// CBRs left out: their pages can't be removed.
     cbr_count: usize,
     db_path: PathBuf,
+    /// What to look through once there are bad pages to look for.
+    check: Check,
     known: Vec<BadPage>,
+    tab: Tab,
+    /// The bad page whose comics are shown; `None` shows what's found of them all.
+    picked: Option<i64>,
+    /// What removing pages last did, until there's something newer to say.
+    removed: Option<Removed>,
     /// Pictures of the bad pages, by ID; `None` if one can't be shown.
     pictures: HashMap<i64, Option<egui::TextureHandle>>,
     scanned: HashMap<usize, Scanned>,
     findings: Vec<Finding>,
     /// Comics that couldn't be read.
     errors: Vec<(PathBuf, String)>,
-    checked: usize,
     run: Option<Run>,
     stopped: bool,
     /// Comics having their bad pages removed: no longer listed.
@@ -140,28 +183,31 @@ impl Drop for BadPagesDialog {
 impl BadPagesDialog {
     /// Looks for bad pages in `comics`; `scope` says what they are, e.g.
     /// "the whole library". Tidy Up shows it with [`Self::review`].
-    pub fn new(scope: String, comics: Vec<(PathBuf, Format)>, known: Vec<BadPage>, db_path: PathBuf, ctx: &egui::Context) -> Self {
-        let cbr_count = comics.iter().filter(|(_, format)| *format == Format::Cbr).count();
-        let comics: Vec<PathBuf> = comics.into_iter().filter(|(_, format)| *format == Format::Cbz).map(|(path, _)| path).collect();
-        let mut order: Vec<usize> = (0..comics.len()).collect();
-        order.sort_by(|&a, &b| natural_cmp(&file_name(&comics[a]), &file_name(&comics[b])));
+    pub fn new(scope: String, comics: Vec<(PathBuf, Format)>, known: Vec<BadPage>, check: Check, db_path: PathBuf, ctx: &egui::Context) -> Self {
         let mut dialog = Self {
             scope,
-            comics,
-            cbr_count,
+            comics: Vec::new(),
+            indices: HashMap::new(),
+            follows: None,
+            recall: false,
+            cbr_count: 0,
             db_path,
+            check,
             known,
+            // Checking comics is to see what's found; otherwise, the list.
+            tab: if check == Check::All { Tab::Found } else { Tab::List },
+            picked: None,
+            removed: None,
             pictures: HashMap::new(),
             scanned: HashMap::new(),
             findings: Vec::new(),
             errors: Vec::new(),
-            checked: 0,
             run: None,
             stopped: false,
             removing: HashSet::new(),
             unticked: HashSet::new(),
             added: HashSet::new(),
-            order,
+            order: Vec::new(),
             names: HashMap::new(),
             review: None,
             picked_comic: false,
@@ -170,65 +216,107 @@ impl BadPagesDialog {
             marked_pages: Vec::new(),
             marked_errors: Vec::new(),
         };
+        dialog.set_comics(comics);
         if !dialog.known.is_empty() {
-            dialog.start(ctx);
+            dialog.start(check, ctx);
         }
         dialog
     }
 
-    fn start(&mut self, ctx: &egui::Context) {
+    /// Keeps to the comics in the library, or in `folder`, as they change.
+    pub fn following(mut self, folder: Option<PathBuf>) -> Self {
+        self.follows = Some(folder);
+        self
+    }
+
+    /// Replaces the comics, keeping what's known of those there already.
+    fn set_comics(&mut self, comics: Vec<(PathBuf, Format)>) {
+        self.cbr_count = comics.iter().filter(|(_, format)| *format == Format::Cbr).count();
+        let comics: Vec<PathBuf> = comics.into_iter().filter(|(_, format)| *format == Format::Cbz).map(|(path, _)| path).collect();
+        if comics == self.comics {
+            return;
+        }
+        let indices: HashMap<PathBuf, usize> = comics.iter().enumerate().map(|(i, path)| (path.clone(), i)).collect();
+        let old = std::mem::replace(&mut self.comics, comics);
+        let moved = |i: usize| indices.get(&old[i]).copied();
+        self.scanned = std::mem::take(&mut self.scanned).into_iter().filter_map(|(i, scanned)| Some((moved(i)?, scanned))).collect();
+        self.names = std::mem::take(&mut self.names).into_iter().filter_map(|(i, names)| Some((moved(i)?, names))).collect();
+        self.review = self.review.take().and_then(|review| Some(Review { comic: moved(review.comic)?, ..review }));
+        self.errors.retain(|(path, _)| indices.contains_key(path));
+        self.order = (0..self.comics.len()).collect();
+        self.order.sort_by(|&a, &b| natural_cmp(&file_name(&self.comics[a]), &file_name(&self.comics[b])));
+        self.recall = self.comics.iter().any(|path| !self.indices.contains_key(path));
+        self.indices = indices;
+        self.refind();
+    }
+
+    /// Looks through the comics that haven't been yet.
+    fn start(&mut self, check: Check, ctx: &egui::Context) {
         if let Some(run) = &self.run {
             run.stop.store(true, Ordering::Relaxed);
         }
-        self.scanned.clear();
-        self.findings.clear();
-        self.errors.clear();
-        self.removing.clear();
-        self.checked = 0;
+        if check == Check::All {
+            self.errors.clear();
+        }
         self.stopped = false;
+        self.recall = false;
 
         let (tx, results) = channel();
         let stop = Arc::new(AtomicBool::new(false));
-        let (paths, db_path, ctx, halt) = (self.comics.clone(), self.db_path.clone(), ctx.clone(), Arc::clone(&stop));
+        let comics: Vec<PathBuf> =
+            self.comics.iter().enumerate().filter(|(i, _)| !self.scanned.contains_key(i)).map(|(_, path)| path.clone()).collect();
+        let (db_path, ctx, halt) = (self.db_path.clone(), ctx.clone(), Arc::clone(&stop));
         std::thread::spawn(move || {
-            // Without the database, every comic is just read again.
-            let db = Database::open(&db_path).ok().map(Mutex::new);
-            let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(MAX_PARALLEL));
-            let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(threads).build() else { return };
-            pool.install(|| {
-                paths.par_iter().enumerate().for_each_with(tx, |tx, (i, path)| {
-                    if halt.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    let result = match run_worker(|| scan(path, db.as_ref(), &halt)) {
-                        Ok(Some(scanned)) => Ok(scanned),
-                        Ok(None) => return,
-                        Err(e) => Err(format!("{e:#}")),
-                    };
-                    let _ = tx.send((i, result));
-                    ctx.request_repaint();
-                });
-            });
+            match check {
+                Check::All => read_comics(&comics, &db_path, tx, &halt, &ctx),
+                Check::Known => recall_comics(comics, &db_path, tx, &halt),
+            }
+            // The results have ended, which is noticed on the next frame.
+            ctx.request_repaint();
         });
-        self.run = Some(Run { results, stop });
+        self.run = Some(Run { check, results, stop });
+    }
+
+    /// Stops looking through comics, keeping what's been found.
+    fn stop(&mut self) {
+        if let Some(run) = self.run.take() {
+            run.stop.store(true, Ordering::Relaxed);
+        }
+        self.stopped = true;
+    }
+
+    /// How many comics have been looked through, or couldn't be.
+    fn checked(&self) -> usize {
+        self.scanned.len() + self.errors.len()
     }
 
     /// Replaces the bad page list, e.g. once pages have been added to it or
     /// forgotten. Comics already checked are compared with it straight away.
     pub fn set_known(&mut self, known: Vec<BadPage>, ctx: &egui::Context) {
-        let never_checked = self.known.is_empty() && self.run.is_none() && self.checked == 0;
+        let never_checked = self.known.is_empty() && self.run.is_none() && self.checked() == 0;
         self.known = known;
         self.pictures.retain(|id, _| self.known.iter().any(|b| b.id == *id));
+        self.picked = self.picked.filter(|id| self.known.iter().any(|b| b.id == *id));
         if never_checked && !self.known.is_empty() {
-            self.start(ctx);
+            self.start(self.check, ctx);
         } else {
             self.refind();
         }
     }
 
     /// Forgets what was found in comics that have changed since, such as
-    /// ones whose bad pages were just removed.
+    /// ones whose bad pages were just removed. If it follows the library,
+    /// adds comics that are new to it and drops ones that are gone.
     pub fn library_changed(&mut self, comics: &[ComicRecord]) {
+        self.forget_changed(comics);
+        if let Some(folder) = &self.follows {
+            let inside = comics.iter().filter(|c| folder.as_ref().is_none_or(|f| c.path.starts_with(f)));
+            let comics = inside.map(|c| (c.path.clone(), c.format)).collect();
+            self.set_comics(comics);
+        }
+    }
+
+    fn forget_changed(&mut self, comics: &[ComicRecord]) {
         let stamps: HashMap<&Path, FileStamp> = comics.iter().map(|c| (c.path.as_path(), (c.size, c.modified))).collect();
         let mut changed: HashSet<usize> = self
             .scanned
@@ -250,14 +338,28 @@ impl BadPagesDialog {
                 self.review = None;
             }
             self.added.retain(|(path, _)| *path != self.comics[i]);
-            self.removing.remove(&self.comics[i]);
-            self.unticked.retain(|(path, _)| *path != self.comics[i]);
+            // Pages kept while others were removed are still wanted.
+            if !self.removing.contains(&self.comics[i]) {
+                self.unticked.retain(|(path, _)| *path != self.comics[i]);
+            }
         }
         self.refind();
     }
 
+    /// Removing bad pages has finished, or couldn't be started. Comics that
+    /// weren't changed are listed again.
+    pub fn removal_ended(&mut self, removed: Option<Removed>, ctx: &egui::Context) {
+        self.removing.clear();
+        self.removed = removed;
+        // The fingerprints of the pages they kept are known.
+        if removed.is_some() && self.run.is_none() {
+            self.start(Check::Known, ctx);
+        }
+    }
+
     fn poll(&mut self) {
         let Some(run) = &self.run else { return };
+        let check = run.check;
         let mut arrived = Vec::new();
         let ended = loop {
             match run.results.try_recv() {
@@ -265,8 +367,10 @@ impl BadPagesDialog {
                 Err(e) => break e == TryRecvError::Disconnected,
             }
         };
-        for (i, result) in arrived {
-            self.checked += 1;
+        for (path, result) in arrived {
+            // Gone from the library since.
+            let Some(&i) = self.indices.get(&path) else { continue };
+            self.errors.retain(|(failed, _)| *failed != path);
             match result {
                 Ok(scanned) => {
                     self.scanned.insert(i, scanned);
@@ -275,193 +379,15 @@ impl BadPagesDialog {
                         self.findings.insert(at, finding);
                     }
                 }
-                Err(e) => self.errors.push((self.comics[i].clone(), e)),
+                Err(e) => self.errors.push((path, e)),
             }
         }
-        if ended || self.checked == self.comics.len() {
+        let all = self.checked() >= self.comics.len();
+        if ended || all {
             self.run = None;
-            self.stopped = self.checked < self.comics.len();
+            self.stopped = check == Check::All && !all;
             self.errors.sort_by(|a, b| natural_cmp(&a.0.to_string_lossy(), &b.0.to_string_lossy()));
         }
-    }
-
-    pub fn show(&mut self, ctx: &egui::Context) -> Option<BadPagesOutcome> {
-        self.poll();
-        let title = "Find Bad Pages";
-        let mut outcome = None;
-        let mut open = true;
-        egui::Window::new(title)
-            .title_bar(false)
-            .default_size([720.0, 600.0])
-            .show(ctx, |ui| {
-                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-                open = !window_header(ui, title);
-                if self.known.is_empty() {
-                    empty_list(ui);
-                    return;
-                }
-                outcome = self.header(ui);
-                ui.separator();
-                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                    if let Some(o) = self.list(ui) {
-                        outcome = Some(o);
-                    }
-                    if let Some(o) = self.body(ui) {
-                        outcome = Some(o);
-                    }
-                });
-            });
-        if !open {
-            outcome = Some(BadPagesOutcome::Close);
-        }
-        outcome
-    }
-
-    fn header(&mut self, ui: &mut egui::Ui) -> Option<BadPagesOutcome> {
-        ui.weak(format!("Checking {}", self.scope));
-        let total = self.comics.len();
-        ui.horizontal(|ui| {
-            if self.run.is_some() {
-                ui.spinner();
-                ui.label(format!("{} of {total} comics checked…", self.checked));
-                if ui.button("Stop").clicked() {
-                    if let Some(run) = self.run.take() {
-                        run.stop.store(true, Ordering::Relaxed);
-                    }
-                    self.stopped = true;
-                }
-            } else {
-                let checked = if self.stopped { format!("Stopped after {} of {total} comics", self.checked) } else { format!("{total} comics checked") };
-                ui.label(format!("{checked}, {} with bad pages.", self.visible().count()));
-                if ui
-                    .button("Check Again")
-                    .on_hover_text("Comics that haven't changed since they were last checked are quick to check again")
-                    .clicked()
-                {
-                    self.start(ui.ctx());
-                }
-            }
-        });
-        if self.cbr_count > 0 {
-            ui.weak(format!("{} CBR comics weren't checked, as pages can't be removed from them. Convert them to CBZ first.", self.cbr_count));
-        }
-
-        let removals = self.removals();
-        if removals.is_empty() {
-            return None;
-        }
-        let mut outcome = None;
-        ui.horizontal(|ui| {
-            let count = removals.len();
-            let label = if count == 1 { "Remove Bad Pages from 1 Comic".to_owned() } else { format!("Remove Bad Pages from {count} Comics") };
-            if ui.button(label).on_hover_text("Rewrites these comics without the ticked pages; originals are moved to the Trash").clicked() {
-                self.removing.extend(removals.iter().map(|(path, _)| path.clone()));
-                outcome = Some(BadPagesOutcome::Remove(removals));
-            }
-        });
-        outcome
-    }
-
-    /// The bad page list, with how many comics each was found in.
-    fn list(&mut self, ui: &mut egui::Ui) -> Option<BadPagesOutcome> {
-        let mut found_in: HashMap<i64, usize> = HashMap::new();
-        for finding in self.visible() {
-            let ids: HashSet<i64> = finding.pages.iter().map(|(_, id)| *id).collect();
-            for id in ids {
-                *found_in.entry(id).or_default() += 1;
-            }
-        }
-        let mut outcome = None;
-        section(ui, &format!("Bad page list ({})", self.known.len()));
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
-            for bad in &self.known {
-                let picture = picture(&mut self.pictures, bad, ui.ctx());
-                ui.allocate_ui_with_layout(vec2(LIST_TILE.x + 16.0, 0.0), egui::Layout::top_down(egui::Align::Center), |ui| {
-                    show_picture(ui, picture.as_ref(), LIST_TILE).on_hover_text(format!("Marked in {}", bad.label));
-                    let count = found_in.get(&bad.id).copied().unwrap_or(0);
-                    ui.label(RichText::new(if count == 1 { "1 comic".to_owned() } else { format!("{count} comics") }).small());
-                    if ui.small_button("Forget").on_hover_text("Take it off the list").clicked() {
-                        outcome = Some(BadPagesOutcome::Forget(bad.id));
-                    }
-                });
-            }
-        });
-        ui.add_space(4.0);
-        ui.weak("Add to the list in the page editor: select pages and click Mark as Bad.");
-        outcome
-    }
-
-    fn body(&mut self, ui: &mut egui::Ui) -> Option<BadPagesOutcome> {
-        let mut outcome = None;
-        section(ui, "Found");
-        let ids: Vec<usize> = self.visible().map(|f| f.comic).collect();
-        for comic in ids {
-            let Some(finding) = self.findings.iter().find(|f| f.comic == comic) else { continue };
-            let path = &self.comics[comic];
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                if let Some(o) = comic_link(ui, path) {
-                    outcome = Some(o);
-                }
-                if ui.small_button("Edit Pages…").on_hover_text("Open it in the page editor with its bad pages removed").clicked()
-                {
-                    outcome = Some(BadPagesOutcome::EditPages(path.clone()));
-                }
-            });
-            let ticked: Vec<bool> = finding.pages.iter().map(|&(n, _)| self.ticked(finding, n)).collect();
-            let pages: Vec<(usize, String, bool, Option<&BadPage>)> = finding
-                .pages
-                .iter()
-                .zip(ticked)
-                .map(|(&(n, id), ticked)| {
-                    let name = self.scanned.get(&comic).map(|s| s.pages[n].name.clone()).unwrap_or_default();
-                    (n, name, ticked, self.known.iter().find(|b| b.id == id))
-                })
-                .collect();
-            let every_page = self.kept(comic).is_empty();
-            ui.indent(path, |ui| {
-                for (n, name, ticked, bad) in pages {
-                    ui.horizontal(|ui| {
-                        let mut tick = ticked;
-                        if ui.checkbox(&mut tick, "").on_hover_text("Remove this page").changed() {
-                            let key = (path.clone(), name.clone());
-                            if tick {
-                                self.unticked.remove(&key);
-                            } else {
-                                self.unticked.insert(key);
-                            }
-                        }
-                        if let Some(bad) = bad {
-                            let picture = picture(&mut self.pictures, bad, ui.ctx());
-                            show_picture(ui, picture.as_ref(), MATCH_TILE).on_hover_text(format!("Looks like the bad page marked in {}", bad.label));
-                        }
-                        ui.label(format!("Page {}", n + 1));
-                        ui.weak(name);
-                    });
-                }
-                if every_page {
-                    ui.colored_label(theme::palette().neutral, "Every ticked page looks like a bad page, so it's left alone.");
-                }
-            });
-        }
-        if self.visible().next().is_none() && self.run.is_none() {
-            ui.add_space(12.0);
-            let text = if self.stopped { "None found in the comics checked." } else { "None found." };
-            ui.label(text);
-        }
-        if !self.errors.is_empty() {
-            section(ui, &format!("Couldn't be checked ({})", self.errors.len()));
-            for (path, error) in &self.errors {
-                ui.horizontal_wrapped(|ui| {
-                    if let Some(o) = comic_link(ui, path) {
-                        outcome = Some(o);
-                    }
-                    ui.colored_label(theme::palette().negative, error);
-                });
-            }
-        }
-        outcome
     }
 }
 
@@ -549,18 +475,15 @@ impl BadPagesDialog {
             ui.heading("Remove Bad Pages");
             if self.run.is_some() {
                 ui.spinner();
-                ui.weak(format!("{} of {total} comics checked…", self.checked));
+                ui.weak(format!("{} of {total} comics checked…", self.checked()));
                 if ui.small_button("Stop Checking").clicked() {
-                    if let Some(run) = self.run.take() {
-                        run.stop.store(true, Ordering::Relaxed);
-                    }
-                    self.stopped = true;
+                    self.stop();
                 }
             } else if self.known.is_empty() {
                 ui.weak("The bad page list is empty");
             } else {
                 let found = self.order.iter().filter(|&&i| self.findings.iter().any(|f| f.comic == i)).count();
-                let checked = if self.stopped { format!("Stopped after {} of {total}", self.checked) } else { crate::tidy::count(total) };
+                let checked = if self.stopped { format!("Stopped after {} of {total}", self.checked()) } else { crate::tidy::count(total) };
                 ui.weak(format!("{checked} checked, {found} with pages that look like bad pages"));
             }
         });
@@ -846,51 +769,44 @@ fn scan(path: &Path, db: Option<&Mutex<Database>>, stop: &AtomicBool) -> anyhow:
     Ok(Some(Scanned { stamp, pages }))
 }
 
-fn empty_list(ui: &mut egui::Ui) {
-    ui.add_space(12.0);
-    ui.label("The bad page list is empty.");
-    ui.add_space(6.0);
-    ui.label(
-        "Open a comic in the page editor (right-click it → Edit Pages…), select pages you don't want, \
-         such as scanner credits or adverts, and click Mark as Bad. Find Bad Pages then looks for pages \
-         that look the same in every comic, even if they've been resized or saved in another format.",
-    );
-    ui.add_space(12.0);
+/// Fingerprints `comics`, several at once.
+fn read_comics(comics: &[PathBuf], db_path: &Path, tx: Sender<ScanResult>, stop: &AtomicBool, ctx: &egui::Context) {
+    // Without the database, every comic is just read again.
+    let db = Database::open(db_path).ok().map(Mutex::new);
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(MAX_PARALLEL));
+    let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(threads).build() else { return };
+    pool.install(|| {
+        comics.par_iter().for_each_with(tx, |tx, path| {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let result = match run_worker(|| scan(path, db.as_ref(), stop)) {
+                Ok(Some(scanned)) => Ok(scanned),
+                Ok(None) => return,
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = tx.send((path.clone(), result));
+            ctx.request_repaint();
+        });
+    });
 }
 
-/// The texture for a bad page's picture, decoded the first time it's shown.
-fn picture(pictures: &mut HashMap<i64, Option<egui::TextureHandle>>, bad: &BadPage, ctx: &egui::Context) -> Option<egui::TextureHandle> {
-    pictures
-        .entry(bad.id)
-        .or_insert_with(|| {
-            let image = image::load_from_memory(&bad.thumbnail).ok()?.to_rgba8();
-            let size = [image.width() as usize, image.height() as usize];
-            let image = egui::ColorImage::from_rgba_unmultiplied(size, &image);
-            Some(ctx.load_texture(format!("bad-page:{}", bad.id), image, Default::default()))
+/// Sends the fingerprints the database has of `comics` as they are now, as
+/// far as the library knows. The comics themselves aren't touched.
+fn recall_comics(comics: Vec<PathBuf>, db_path: &Path, tx: Sender<ScanResult>, stop: &AtomicBool) {
+    let comics: HashSet<PathBuf> = comics.into_iter().collect();
+    let recalled = Database::open(db_path).and_then(|db| {
+        db.each_page_fingerprints(|path, stamp, pages| {
+            if comics.contains(path) {
+                let _ = tx.send((path.to_path_buf(), Ok(Scanned { stamp, pages })));
+            }
+            !stop.load(Ordering::Relaxed)
         })
-        .clone()
-}
-
-fn show_picture(ui: &mut egui::Ui, texture: Option<&egui::TextureHandle>, size: egui::Vec2) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
-    match texture {
-        Some(texture) => {
-            let scale = (size.x / texture.size_vec2().x).min(size.y / texture.size_vec2().y);
-            let fitted = egui::Rect::from_center_size(rect.center(), texture.size_vec2() * scale);
-            egui::Image::from_texture(texture).paint_at(ui, fitted);
-        }
-        None => {
-            ui.painter().rect_filled(rect, 2.0, ui.visuals().faint_bg_color);
-        }
+    });
+    if let Err(e) = recalled {
+        // They're listed as not checked, and can be.
+        eprintln!("page fingerprints: {e:#}");
     }
-    response
-}
-
-/// The comic's file name as a link that shows it in the library.
-fn comic_link(ui: &mut egui::Ui, path: &Path) -> Option<BadPagesOutcome> {
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let response = ui.link(RichText::new(name)).on_hover_text(format!("{}\nClick to show it in the library", path.display()));
-    response.clicked().then(|| BadPagesOutcome::Show(path.to_path_buf()))
 }
 
 #[cfg(test)]
@@ -913,12 +829,11 @@ mod tests {
     fn dialog(ctx: &egui::Context) -> BadPagesDialog {
         let comics = vec![(PathBuf::from("/c/b.cbz"), Format::Cbz), (PathBuf::from("/c/a.cbz"), Format::Cbz), (PathBuf::from("/c/x.cbr"), Format::Cbr)];
         // No bad pages yet, so nothing is read.
-        let mut d = BadPagesDialog::new("test".into(), comics, Vec::new(), PathBuf::from("/nonexistent/library.db"), ctx);
+        let mut d = BadPagesDialog::new("test".into(), comics, Vec::new(), Check::All, PathBuf::from("/nonexistent/library.db"), ctx);
         assert!(d.run.is_none());
         assert_eq!((d.comics.len(), d.cbr_count), (2, 1));
         d.scanned.insert(0, Scanned { stamp: (1, 1), pages: vec![page("01.jpg", 0), page("02.jpg", 1), page("zz.jpg", 2)] });
         d.scanned.insert(1, Scanned { stamp: (1, 1), pages: vec![page("01.jpg", 2)] });
-        d.checked = 2;
         d
     }
 
@@ -972,7 +887,7 @@ mod tests {
         let ctx = egui::Context::default();
         let comics = vec![(PathBuf::from("/c/new.cbz"), Format::Cbz)];
         // The bad page list is empty, so nothing is checked.
-        let mut d = BadPagesDialog::new("test".into(), comics, Vec::new(), PathBuf::from("/nonexistent/library.db"), &ctx);
+        let mut d = BadPagesDialog::new("test".into(), comics, Vec::new(), Check::All, PathBuf::from("/nonexistent/library.db"), &ctx);
         assert!(d.removals().is_empty());
         d.names.insert(0, Ok(((1, 1), vec!["01.jpg".into(), "02.jpg".into(), "credits.jpg".into()])));
         d.set_removed(0, "credits.jpg", true);
@@ -1005,5 +920,162 @@ mod tests {
         d.library_changed(&records);
         assert_eq!(d.findings.len(), 1);
         assert_eq!(d.comics[d.findings[0].comic], Path::new("/c/a.cbz"));
+    }
+
+    #[test]
+    fn opens_with_what_is_known_without_reading_comics() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("library.db");
+        let summary = || crate::archive::Summary { format: Format::Cbz, page_count: 2, recompressible_pages: 0, comic_info: None };
+        // None of these exist, so reading one would be an error.
+        let paths = ["/c/checked.cbz", "/c/changed.cbz", "/c/new.cbz"].map(PathBuf::from);
+        let mut db = Database::open(&db_path).unwrap();
+        let records: Vec<ComicRecord> = paths.iter().map(|path| ComicRecord::from_summary(path.clone(), 5, 7, 0, summary())).collect();
+        db.apply_changes(&records, &[]).unwrap();
+        let pages = [page("01.jpg", 0), page("02.jpg", 2)];
+        db.set_page_fingerprints(&paths[0], (5, 7), &pages).unwrap();
+        db.set_page_fingerprints(&paths[1], (5, 6), &pages).unwrap();
+
+        let ctx = egui::Context::default();
+        let known = vec![BadPage { id: 1, fingerprint: fingerprint(2), label: String::new(), thumbnail: Vec::new() }];
+        let comics = paths.iter().map(|path| (path.clone(), Format::Cbz)).collect();
+        let mut d = BadPagesDialog::new("test".into(), comics, known, Check::Known, db_path, &ctx);
+        while d.run.is_some() {
+            d.poll();
+        }
+        assert!(d.errors.is_empty());
+        assert_eq!(d.scanned.keys().copied().collect::<Vec<_>>(), [0], "not the one that changed since");
+        assert_eq!(d.findings.len(), 1);
+        assert_eq!(d.removal_counts(), (1, 1));
+
+        // Asked for, the rest are read, and only those.
+        d.start(Check::All, &ctx);
+        while d.run.is_some() {
+            d.poll();
+        }
+        assert_eq!((d.scanned.len(), d.errors.len()), (1, 2));
+    }
+
+    #[test]
+    fn comics_whose_removal_failed_are_listed_again() {
+        let ctx = egui::Context::default();
+        let mut d = dialog(&ctx);
+        d.set_known(vec![BadPage { id: 1, fingerprint: fingerprint(2), label: String::new(), thumbnail: Vec::new() }], &ctx);
+        d.removing.insert(PathBuf::from("/c/b.cbz"));
+        assert_eq!((d.visible().count(), d.removal_counts()), (1, (0, 0)));
+        d.removal_ended(None, &ctx);
+        assert_eq!((d.visible().count(), d.removal_counts()), (2, (1, 1)));
+    }
+
+    /// The texts shown in the window, and where.
+    fn texts(d: &mut BadPagesDialog, ctx: &egui::Context, removing: Option<(usize, usize)>) -> Vec<(String, egui::Rect)> {
+        let mut found = Vec::new();
+        for _ in 0..3 {
+            let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 800.0)));
+            let job = removing.map(|(done, total)| super::super::JobStatus {
+                title: "Removing bad pages",
+                done,
+                total,
+                current: "b.cbz",
+                comic: None,
+                cancelling: false,
+            });
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect, ..Default::default() }, |ui| {
+                let ctx = ui.ctx().clone();
+                d.show(&ctx, job);
+            });
+            output.textures_delta.clear();
+            found = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) => Some((text.galley.text().to_owned(), text.visual_bounding_rect())),
+                    _ => None,
+                })
+                .collect();
+        }
+        found
+    }
+
+    #[test]
+    fn the_window_shows_the_removal_and_what_it_did() {
+        let ctx = egui::Context::default();
+        theme::apply_for_test(&ctx);
+        let mut d = dialog(&ctx);
+        d.set_known(vec![BadPage { id: 1, fingerprint: fingerprint(2), label: String::new(), thumbnail: Vec::new() }], &ctx);
+        let has = |texts: &[(String, egui::Rect)], text: &str| texts.iter().any(|(t, _)| t == text);
+        assert!(has(&texts(&mut d, &ctx, None), "Remove 1 Page"));
+
+        d.removing.insert(PathBuf::from("/c/b.cbz"));
+        let shown = texts(&mut d, &ctx, Some((0, 1)));
+        for text in ["Removing (0/1)", "Removing bad pages 0/1", "b.cbz", "Stop Removing"] {
+            assert!(has(&shown, text), "no “{text}” in {shown:?}");
+        }
+        assert!(!has(&shown, "Remove 1 Page"));
+
+        d.removal_ended(Some(Removed { comics: 1, failed: 2, stopped: false }), &ctx);
+        let shown = texts(&mut d, &ctx, None);
+        assert!(has(&shown, "Removed bad pages from 1 comic. 2 couldn't be changed."), "{shown:?}");
+    }
+
+    #[test]
+    fn the_bad_page_list_lines_up() {
+        let ctx = egui::Context::default();
+        theme::apply_for_test(&ctx);
+        let mut d = dialog(&ctx);
+        let bad = |id| BadPage { id, fingerprint: fingerprint(2), label: "a long name for a comic, ".repeat(id as usize), thumbnail: Vec::new() };
+        d.set_known((1..=7).map(bad).collect(), &ctx);
+        d.tab = Tab::List;
+        let shown = texts(&mut d, &ctx, None);
+        let mut rows: Vec<(f32, usize)> = Vec::new();
+        for (_, rect) in shown.iter().filter(|(t, _)| t == "Forget") {
+            match rows.iter_mut().find(|(top, _)| (*top - rect.top()).abs() < 0.5) {
+                Some((_, count)) => *count += 1,
+                None => rows.push((rect.top(), 1)),
+            }
+        }
+        // As many as fit across, then the rest: not each lower than the last.
+        assert!(rows.len() <= 2 && rows[0].1 >= 4, "{rows:?}");
+    }
+
+    #[test]
+    fn the_window_follows_the_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("library.db");
+        let record = |path: &str| {
+            let summary = crate::archive::Summary { format: Format::Cbz, page_count: 2, recompressible_pages: 0, comic_info: None };
+            ComicRecord::from_summary(PathBuf::from(path), 5, 7, 0, summary)
+        };
+        let before = [record("/c/b.cbz"), record("/c/gone.cbz"), record("/c/z.cbz")];
+        // One before the rest, one renamed so its pages are known, one elsewhere.
+        let after = [record("/c/a new.cbz"), record("/c/b.cbz"), record("/c/renamed.cbz"), record("/c/z.cbz"), record("/other/d.cbz")];
+        let mut db = Database::open(&db_path).unwrap();
+        db.apply_changes(&after, &[]).unwrap();
+        for path in ["/c/b.cbz", "/c/renamed.cbz", "/c/z.cbz"] {
+            db.set_page_fingerprints(Path::new(path), (5, 7), &[page("01.jpg", 0), page("02.jpg", 2)]).unwrap();
+        }
+
+        let ctx = egui::Context::default();
+        theme::apply_for_test(&ctx);
+        let known = vec![BadPage { id: 1, fingerprint: fingerprint(2), label: String::new(), thumbnail: Vec::new() }];
+        let comics = before.iter().map(|c| (c.path.clone(), c.format)).collect();
+        let mut d = BadPagesDialog::new("test".into(), comics, known, Check::Known, db_path, &ctx).following(Some("/c".into()));
+        let found = |d: &BadPagesDialog| d.findings.iter().map(|f| d.comics[f.comic].display().to_string()).collect::<Vec<_>>();
+        // The library changes before the results are taken in.
+        d.library_changed(&after);
+        while d.run.is_some() {
+            d.poll();
+        }
+        assert_eq!(found(&d), ["/c/b.cbz", "/c/z.cbz"]);
+        assert_eq!(d.comics.len(), 4, "not the one in another folder, or the one that's gone");
+
+        texts(&mut d, &ctx, None);
+        while d.run.is_some() {
+            d.poll();
+        }
+        assert_eq!(found(&d), ["/c/b.cbz", "/c/renamed.cbz", "/c/z.cbz"]);
+        let shown = texts(&mut d, &ctx, None);
+        assert!(shown.iter().any(|(t, _)| t == "Check 1 Comic"), "the new one, read only when asked for: {shown:?}");
+        assert!(d.errors.is_empty());
     }
 }

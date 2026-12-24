@@ -30,11 +30,11 @@ use crate::library::series_check::{self, MetronFacts};
 use crate::library::watch::LibraryWatch;
 use crate::library::{ComicRecord, Database, LibraryKind, Root, kind_of, pull_list, stats};
 use crate::ui::{
-    ALREADY_COMPRESSED, AboutDialog, AddFolderDialog, AddFolderOutcome, AniListDialog, AniListTarget, BadPagesDialog, BadPagesOutcome, ComicAction, ComicGrid, ComicTable, ComicVineDialog, ComicVineTarget, ComicView, CompressDialog, CompressOutcome,
+    ALREADY_COMPRESSED, AboutDialog, AddFolderDialog, AddFolderOutcome, AniListDialog, AniListTarget, BadPagesDialog, BadPagesOutcome, Check, Removed, ComicAction, ComicGrid, ComicTable, ComicVineDialog, ComicVineTarget, ComicView, CompressDialog, CompressOutcome,
     DetailsPane, EditorOutcome, ErrorsDialog, FieldValues, FolderTree, HealthDialog, HealthOutcome, InfoEditor, PageEditor,
     LookupDialog, MetronAccess, MetronFillDialog, MetronFillOutcome, PageEditorOutcome, PullListOutcome, PullListView, QuitOutcome, Scope, ScrapeOutcome,
     ArcsOutcome, Selection, SeriesCheckDialog, SeriesCheckOutcome, SettingsDialog, SettingsOutcome, StatsDialog,
-    StoryArcsDialog, DetailsItem, DetailsOutcome, DetailsReview, TidyAction, TidyJobStatus, TidyView, TidyWindow, ToastKind, Toasts,
+    StoryArcsDialog, DetailsItem, DetailsOutcome, DetailsReview, JobStatus, TidyAction, TidyView, TidyWindow, ToastKind, Toasts,
     TreeAction, comic_grid, comic_progress, job_fraction, progress_bar,
     show_quit_dialog, widgets,
 };
@@ -140,6 +140,24 @@ struct JobProgress {
     current: String,
     /// What's being done to the current comic, and how much of it is done.
     comic: Option<(convert::Stage, f32)>,
+}
+
+impl JobProgress {
+    fn status(&self) -> JobStatus<'_> {
+        JobStatus {
+            title: self.handle.kind.title(),
+            done: self.done,
+            total: self.total,
+            current: &self.current,
+            comic: self.comic,
+            cancelling: self.handle.is_cancelling(),
+        }
+    }
+
+    /// Removing bad pages for the Bad Pages window, rather than Tidy Up.
+    fn is_bad_page_removal(&self) -> bool {
+        self.handle.kind == JobKind::RemoveBadPages && !self.tidy
+    }
 }
 
 impl PullboxApp {
@@ -491,7 +509,7 @@ impl PullboxApp {
             ui.close();
             self.open_health(ui.ctx(), None);
         }
-        if ui.add_enabled(can_check, icons::button("edit-find", "", "Find Bad Pages…")).clicked() {
+        if ui.add_enabled(can_check, icons::button("edit-find", "", "Bad Pages…")).clicked() {
             ui.close();
             self.open_bad_pages(ui.ctx(), None);
         }

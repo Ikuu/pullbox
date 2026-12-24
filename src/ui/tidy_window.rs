@@ -19,6 +19,10 @@ use crate::theme;
 use crate::tidy::{self, Needs, Step, StepState, TidyRun};
 
 const STEPS_WIDTH: f32 = 230.0;
+/// Room for the separator and buttons along the bottom.
+const FOOTER_HEIGHT: f32 = 44.0;
+/// The widest a step's progress bars get.
+const PROGRESS_WIDTH: f32 = 520.0;
 /// How long a step ignores clicks once shown, so the second click of a
 /// double-click on Start or a step's button doesn't land on the next step's.
 const SETTLE_SECS: f64 = 0.4;
@@ -53,7 +57,8 @@ pub enum TidyAction {
     BadPages(BadPagesOutcome),
 }
 
-/// The job a step is running, shown in the window.
+/// A job that's running, shown in the window that started it.
+#[derive(Clone, Copy)]
 pub struct JobStatus<'a> {
     pub title: &'a str,
     pub done: usize,
@@ -292,32 +297,10 @@ impl TidyWindow {
 /// A step's job running: what it's doing and how far it's got.
 fn working_page(ui: &mut egui::Ui, step: Option<Step>, job: Option<JobStatus>) -> Option<TidyAction> {
     ui.heading(step.map_or("Tidy Up", Step::title));
-    ui.add_space(8.0);
     let mut action = None;
-    match &job {
-        Some(job) => {
-            let width = ui.available_width().min(520.0);
-            let comic = job.comic.map(|(stage, done)| (done, comic_progress(stage, done)));
-            // With only one comic, its progress is the job's.
-            let text = match &comic {
-                Some((_, text)) if job.total == 1 => text.clone(),
-                _ => format!("{} {}/{}", job.title, job.done, job.total),
-            };
-            progress_bar(ui, width, job_fraction(job.done, job.total, job.comic), &text);
-            ui.add_space(4.0);
-            let current = if job.cancelling { "Stopping after the current comic…" } else { job.current };
-            ui.add(egui::Label::new(RichText::new(current).weak()).truncate());
-            if let Some((done, text)) = comic
-                && job.total > 1
-            {
-                ui.add_space(4.0);
-                progress_bar(ui, width, done, &text);
-            }
-        }
-        None => {
-            ui.spinner();
-        }
-    }
+    let mut space = ui.available_rect_before_wrap();
+    space.max.y -= FOOTER_HEIGHT;
+    working_progress(ui, space, job.as_ref());
     let cancelling = job.as_ref().is_some_and(|j| j.cancelling);
     footer(ui, |ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -330,6 +313,37 @@ fn working_page(ui: &mut egui::Ui, step: Option<Step>, job: Option<JobStatus>) -
         });
     });
     action
+}
+
+/// The job's progress, in the middle of `space`. Doesn't move `ui` on.
+pub fn working_progress(ui: &mut egui::Ui, space: egui::Rect, job: Option<&JobStatus>) {
+    // As tall whether or not the current comic has a bar of its own yet, so
+    // nothing moves as comics start and finish.
+    let bars = if job.is_some_and(|job| job.total > 1) { 2.0 } else { 1.0 };
+    let gap = 8.0;
+    let height = bars * (progress_bar::HEIGHT + gap) + ui.text_style_height(&egui::TextStyle::Body);
+    let size = vec2(space.width().min(PROGRESS_WIDTH), height);
+    let area = egui::Rect::from_center_size(space.center(), size);
+    let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(area).layout(egui::Layout::top_down(egui::Align::Center)));
+    ui.spacing_mut().item_spacing.y = gap;
+    let Some(job) = job else {
+        ui.spinner();
+        return;
+    };
+    let comic = job.comic.map(|(stage, done)| (done, comic_progress(stage, done)));
+    // With only one comic, its progress is the job's.
+    let text = match &comic {
+        Some((_, text)) if job.total == 1 => text.clone(),
+        _ => format!("{} {}/{}", job.title, job.done, job.total),
+    };
+    progress_bar(&mut ui, size.x, job_fraction(job.done, job.total, job.comic), &text);
+    let current = if job.cancelling { "Stopping after the current comic…" } else { job.current };
+    ui.add(egui::Label::new(RichText::new(current).weak()).truncate());
+    if let Some((done, text)) = comic
+        && job.total > 1
+    {
+        progress_bar(&mut ui, size.x, done, &text);
+    }
 }
 
 /// A step in the list: its number, title and how far it's got.
@@ -411,5 +425,45 @@ mod tests {
         assert_eq!(job_fraction(1, 4, None), 0.25);
         assert_eq!(job_fraction(0, 0, None), 0.0);
         assert_eq!(comic_progress(Stage::Unpacking, 0.239), "Unpacking 23%");
+    }
+
+    /// Where each text of the working page is, drawn in 1000 by 800 points.
+    fn working_texts(job: Option<JobStatus>) -> Vec<(String, egui::Rect)> {
+        let ctx = egui::Context::default();
+        theme::apply_for_test(&ctx);
+        let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 800.0)));
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect, ..Default::default() }, |ui| {
+            working_page(ui, Some(Step::Details), job);
+        });
+        output.textures_delta.clear();
+        let texts = output.shapes.iter().filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) => Some((text.galley.text().to_owned(), text.visual_bounding_rect())),
+            _ => None,
+        });
+        texts.collect()
+    }
+
+    #[test]
+    fn progress_is_in_the_middle_and_stays_put() {
+        let long = format!("{}.cbz", "Uncanny X-Men ".repeat(20));
+        let find = |texts: &[(String, egui::Rect)], start: &str| {
+            texts.iter().find(|(t, _)| t.starts_with(start)).unwrap_or_else(|| panic!("no “{start}” in {texts:?}")).1
+        };
+        for total in [1, 3] {
+            let job = |comic, current| JobStatus { title: "Saving metadata", done: 0, total, current, comic, cancelling: false };
+            let waiting = working_texts(Some(job(None, "a.cbz")));
+            let bar = find(&waiting, "Saving metadata 0/");
+            let name = find(&waiting, "a.cbz");
+            assert!((bar.center().x - 500.0).abs() < 2.0 && (name.center().x - 500.0).abs() < 2.0, "{waiting:?}");
+            assert!((bar.center().y - 380.0).abs() < 40.0, "{waiting:?}");
+            assert!(name.top() >= bar.bottom());
+
+            let busy = working_texts(Some(job(Some((Stage::Saving, 0.5)), &long)));
+            let first = find(&busy, if total == 1 { "Saving" } else { "Saving metadata 0/" });
+            assert!((first.center().y - bar.center().y).abs() < 1.0, "moved: {waiting:?} {busy:?}");
+            assert!(find(&busy, "Uncanny").width() <= PROGRESS_WIDTH, "{busy:?}");
+            // The footer's still at the bottom.
+            assert!(find(&busy, "Stop Tidying").bottom() > 760.0, "{busy:?}");
+        }
     }
 }

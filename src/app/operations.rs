@@ -145,6 +145,8 @@ impl PullboxApp {
 
         if let Some(result) = finished {
             let kind = job.handle.kind;
+            let removal = job.is_bad_page_removal();
+            let mut removed = None;
             let tidy = job.tidy;
             // The report only says so if comics were left out, which they
             // aren't when stopped during the last one.
@@ -154,6 +156,7 @@ impl PullboxApp {
             let mut changes = None;
             match result {
                 Ok(mut report) => {
+                    removed = Some(Removed { comics: report.succeeded, failed: report.errors.len(), stopped: report.cancelled });
                     if report.moved.is_empty() && report.errors.is_empty() {
                         changes = Some(std::mem::take(&mut report.changes));
                     }
@@ -183,6 +186,11 @@ impl PullboxApp {
                 None => self.reload(),
             };
             self.report_error(reloaded);
+            if removal
+                && let Some(dialog) = &mut self.bad_pages
+            {
+                dialog.removal_ended(removed, ctx);
+            }
             if tidy {
                 if carry_on { self.advance_tidy(ctx) } else { self.stop_tidy() }
             }

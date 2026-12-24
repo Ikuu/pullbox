@@ -42,7 +42,8 @@ pub enum TreeAction {
     Stats(Option<PathBuf>),
     /// Look for damaged archives, bad pages and junk in a folder, or the whole library.
     CheckArchives(Option<PathBuf>),
-    /// Look for pages like the ones on the bad page list in a folder, or the whole library.
+    /// Look for pages like the ones on the bad page list in a folder, or just
+    /// open the list for the whole library.
     FindBadPages(Option<PathBuf>),
     /// Organise the manga in a folder into story arcs.
     StoryArcs(PathBuf),
@@ -192,7 +193,7 @@ impl FolderTree {
                     action = Some(TreeAction::CheckArchives(None));
                     ui.close();
                 }
-                if ui.add(icons::button("edit-find", "", "Find Bad Pages…")).clicked() {
+                if ui.add(icons::button("edit-find", "", "Bad Pages…")).clicked() {
                     action = Some(TreeAction::FindBadPages(None));
                     ui.close();
                 }

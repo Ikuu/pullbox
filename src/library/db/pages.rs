@@ -1,4 +1,5 @@
 use super::*;
+use crate::util::natural_cmp;
 
 impl Database {
     // ----- bad pages -----
@@ -34,17 +35,37 @@ impl Database {
     }
 
     /// The fingerprints of a comic's pages, if they were taken of the
-    /// file as it is now.
+    /// file as it is now. Older builds stored its modification time in
+    /// seconds rather than nanoseconds, which counts too.
     pub fn page_fingerprints(&self, path: &Path, stamp: FileStamp) -> Result<Option<Vec<PageFingerprint>>> {
         let pages: Option<Vec<u8>> = self
             .conn
             .query_row(
-                "SELECT pages FROM page_fingerprints WHERE path = ?1 AND size = ?2 AND modified = ?3",
+                "SELECT pages FROM page_fingerprints WHERE path = ?1 AND size = ?2 AND modified IN (?3, ?3 / 1000000000)",
                 params![path_str(path)?, stamp.0 as i64, stamp.1],
                 |r| r.get(0),
             )
             .optional()?;
         Ok(pages.as_deref().and_then(bad_pages::decode_pages))
+    }
+
+    /// Calls `each` with the fingerprints of every comic in the library that
+    /// hasn't changed since they were taken, until it returns false.
+    pub fn each_page_fingerprints(&self, mut each: impl FnMut(&Path, FileStamp, Vec<PageFingerprint>) -> bool) -> Result<()> {
+        let mut stmt = self.conn.prepare(
+            "SELECT c.path, c.size, c.modified, f.pages FROM page_fingerprints f
+             JOIN comics c ON c.path = f.path AND c.size = f.size AND f.modified IN (c.modified, c.modified / 1000000000)",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let (path, size, modified) = (row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get(2)?);
+            if let Some(pages) = bad_pages::decode_pages(&row.get::<_, Vec<u8>>(3)?)
+                && !each(Path::new(&path), (size as u64, modified), pages)
+            {
+                break;
+            }
+        }
+        Ok(())
     }
 
     pub fn set_page_fingerprints(&self, path: &Path, stamp: FileStamp, pages: &[PageFingerprint]) -> Result<()> {
@@ -53,6 +74,19 @@ impl Database {
             params![path_str(path)?, stamp.0 as i64, stamp.1, bad_pages::encode_pages(pages)],
         )?;
         Ok(())
+    }
+
+    /// Keeps the fingerprints of the pages `kept` when the rest are removed
+    /// from a comic, which is `now` as the library has it and `was` before.
+    pub fn keep_page_fingerprints(&self, was: FileStamp, now: &ComicRecord, kept: &[String]) -> Result<()> {
+        let Some(mut pages) = self.page_fingerprints(&now.path, was)? else { return Ok(()) };
+        pages.retain(|page| kept.contains(&page.name));
+        // Pages are renumbered if their names didn't put them in order.
+        let renumbered = kept.windows(2).any(|w| natural_cmp(&w[0], &w[1]).is_ge());
+        if renumbered || pages.len() != kept.len() || now.page_count as usize != kept.len() {
+            return Ok(());
+        }
+        self.set_page_fingerprints(&now.path, (now.size, now.modified), &pages)
     }
 
     // ----- tidying up -----
