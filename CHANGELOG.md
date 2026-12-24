@@ -5,7 +5,7 @@ section as its GitHub release notes, followed by
 `packaging/release-install.md`. Keep each entry on one line: GitHub shows
 line breaks in release notes as they are.
 
-## Unreleased
+## 0.13.0 – 2026-12-24
 
 ### Additions
 - Bad Pages has a tab with the bad page list as a grid of pictures, each with how many comics it's in. Click one to see just those comics
