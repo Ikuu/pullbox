@@ -492,7 +492,7 @@ impl BadPagesDialog {
              Select them and click Mark as Bad to remove them, and to look for them in the other comics and next time."
         } else {
             "Pages that look like ones on the bad page list are marked to be removed. Look through the pages to check: \
-             double-click a page to remove or keep it, or select pages and click Mark as Bad to look for them in the other comics too."
+             press Space or R on a page to remove or keep it, or select pages and click Mark as Bad to look for them in the other comics too."
         };
         ui.label(RichText::new(text).small().weak());
         if self.cbr_count > 0 {
@@ -563,6 +563,7 @@ impl BadPagesDialog {
 
         let mut clicked = None;
         let mut toggled = None;
+        let mut hovered = None;
         let known = &self.known;
         let Some(review) = &mut self.review else { return };
         ui.horizontal_top(|ui| {
@@ -591,6 +592,9 @@ impl BadPagesDialog {
                                 } else if response.clicked() {
                                     clicked = Some(n);
                                 }
+                                if response.hovered() {
+                                    hovered = Some(name);
+                                }
                             }
                         });
                     }
@@ -618,9 +622,23 @@ impl BadPagesDialog {
             review.picks.click(&names, n, modifiers);
             ui.ctx().request_repaint();
         }
+        let mut switched = Vec::new();
+        if page_tiles::remove_key_pressed(ui) {
+            if let Some(name) = hovered {
+                review.picks.point_at(name);
+            }
+            switched.extend(names.iter().filter(|n| review.picks.contains(n)));
+        }
         if let Some(name) = toggled {
             let remove = !to_remove.contains(&name);
             self.set_removed(comic, &name, remove);
+            ui.ctx().request_repaint();
+        }
+        if !switched.is_empty() {
+            let remove = !switched.iter().all(|n| to_remove.contains(*n));
+            for name in switched {
+                self.set_removed(comic, name, remove);
+            }
             ui.ctx().request_repaint();
         }
     }
@@ -634,7 +652,7 @@ impl BadPagesDialog {
         ui.horizontal(|ui| {
             toggle = ui
                 .add_enabled(!selected.is_empty(), egui::Button::new(if all_removed { "Keep" } else { "Remove" }))
-                .on_hover_text("Remove or keep the selected pages (Delete)")
+                .on_hover_text("Remove or keep the selected pages (Space, R or Delete)")
                 .clicked();
             mark = ui
                 .add_enabled(!selected.is_empty() && self.marking == 0, egui::Button::new("Mark as Bad"))
@@ -649,7 +667,7 @@ impl BadPagesDialog {
                 loading(ui, "Adding to the bad page list…");
             }
         });
-        ui.label(RichText::new("Double-click a page to remove or keep it. Ctrl+click or Shift+click selects more than one.").small().weak());
+        ui.label(RichText::new("Point at a page and press Space or R, or double-click it, to remove or keep it. Ctrl+click or Shift+click selects more than one.").small().weak());
         ui.add_space(4.0);
 
         let keys = ui.input(|i| {
@@ -892,6 +910,65 @@ mod tests {
         d.names.insert(0, Ok(((1, 1), vec!["01.jpg".into(), "02.jpg".into(), "credits.jpg".into()])));
         d.set_removed(0, "credits.jpg", true);
         assert_eq!(d.removals(), [(PathBuf::from("/c/new.cbz"), ((1, 1), vec!["01.jpg".to_owned(), "02.jpg".to_owned()]))]);
+    }
+
+    #[test]
+    fn space_or_r_removes_the_page_pointed_at() {
+        let ctx = egui::Context::default();
+        theme::apply_for_test(&ctx);
+        let mut d = dialog(&ctx);
+        let names: Vec<String> = ["01.jpg", "02.jpg", "zz.jpg"].map(str::to_owned).to_vec();
+        d.names.insert(0, Ok(((1, 1), names)));
+        d.review = Some(Review { comic: 0, images: Some(PageImages::empty(Path::new("/c/b.cbz"))), picks: PagePicks::default() });
+        d.picked_comic = true;
+        let size = vec2(1200.0, 800.0);
+        let draw = |d: &mut BadPagesDialog, events: Vec<egui::Event>| {
+            let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size));
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect, events, ..Default::default() }, |ui| {
+                d.review(ui, size);
+            });
+            output.textures_delta.clear();
+            output.shapes.iter().find_map(|clipped| match &clipped.shape {
+                // The caption below the first page.
+                egui::Shape::Text(text) if text.galley.text() == "1" => Some(text.visual_bounding_rect().center()),
+                _ => None,
+            })
+        };
+        let event = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        let press = |d: &mut BadPagesDialog, key| {
+            draw(d, vec![event(key, true)]);
+            draw(d, vec![event(key, false)]);
+        };
+        draw(&mut d, Vec::new());
+        let first = draw(&mut d, Vec::new()).expect("the first page is shown");
+
+        // Pointed at, without clicking it.
+        draw(&mut d, vec![egui::Event::PointerMoved(first)]);
+        draw(&mut d, vec![event(egui::Key::Space, true)]);
+        assert_eq!(d.to_remove(0), HashSet::from(["01.jpg"]));
+        // Another press without a release is what holding it down sends.
+        draw(&mut d, vec![event(egui::Key::Space, true)]);
+        assert_eq!(d.to_remove(0), HashSet::from(["01.jpg"]), "held down");
+        draw(&mut d, vec![event(egui::Key::Space, false)]);
+        press(&mut d, egui::Key::R);
+        assert!(d.to_remove(0).is_empty(), "kept again");
+
+        // One of several selected: all of them.
+        d.review.as_mut().unwrap().picks.selected = HashSet::from(["01.jpg".to_owned(), "zz.jpg".to_owned()]);
+        press(&mut d, egui::Key::R);
+        assert_eq!(d.to_remove(0), HashSet::from(["01.jpg", "zz.jpg"]));
+
+        // Not pointing at a page: the ones selected.
+        draw(&mut d, vec![egui::Event::PointerMoved(egui::pos2(1.0, 1.0))]);
+        press(&mut d, egui::Key::Space);
+        assert!(d.to_remove(0).is_empty());
+
+        // Clicking a page leaves the keys working.
+        let button = |pressed| egui::Event::PointerButton { pos: first, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        draw(&mut d, vec![egui::Event::PointerMoved(first), button(true)]);
+        draw(&mut d, vec![button(false)]);
+        press(&mut d, egui::Key::Space);
+        assert_eq!(d.to_remove(0), HashSet::from(["01.jpg"]));
     }
 
     #[test]

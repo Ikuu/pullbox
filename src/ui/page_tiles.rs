@@ -294,6 +294,33 @@ impl PagePicks {
     pub fn contains(&self, name: &str) -> bool {
         self.selected.contains(name)
     }
+
+    /// Picks page `name` as the one pointed at when a key is pressed, unless
+    /// it's one of those picked already: then the key is for all of them.
+    pub fn point_at(&mut self, name: &str) {
+        if !self.contains(name) {
+            self.selected = HashSet::from([name.to_owned()]);
+            self.focus = Some(name.to_owned());
+        }
+    }
+}
+
+/// Whether Space or R was pressed, to remove or keep the page pointed at, or
+/// the selected ones if none is. Not while it's held down, which would keep
+/// switching between the two, or when it's meant for something else.
+pub fn remove_key_pressed(ui: &egui::Ui) -> bool {
+    if ui.ctx().egui_wants_keyboard_input() || !ui.ctx().memory(|m| m.allows_interaction(ui.layer_id())) {
+        return false;
+    }
+    ui.input(|i| {
+        i.events.iter().any(|event| {
+            matches!(
+                event,
+                egui::Event::Key { key: egui::Key::Space | egui::Key::R, pressed: true, repeat: false, modifiers, .. }
+                    if modifiers.is_none()
+            )
+        })
+    })
 }
 
 /// How many tiles fit across `width`.

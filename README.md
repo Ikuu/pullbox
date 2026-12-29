@@ -29,7 +29,8 @@ A desktop app for managing, tagging and compressing CBZ/CBR comic libraries.
   comic's details as they now are and can edit any by hand (Check details,
   saved when you continue); for bad pages, every comic's
   pages are shown, with those that look like ones on the bad page list
-  marked to be removed: double-click any page to remove or keep it, and
+  marked to be removed: point at any page and press `Space` or `R` (or
+  double-click it) to remove or keep it, and
   **Mark as Bad** to find it in the other comics too. Any step can be skipped,
   or the tidy-up stopped. Choose the steps and compression quality in
   Settings. Comics leave To Tidy once every step is done, or with **Mark as
@@ -248,6 +249,8 @@ being worked on, so no comic is left half-finished.
 | `F5`              | Refresh the selected folder, or the whole library         |
 | `Ctrl+F`          | Search                                                    |
 | `Escape`          | Clear the search                                          |
+| `Space` or `R`    | Remove or keep the page pointed at (Edit Pages, Tidy Up)  |
+| `Delete`          | Remove or keep the selected pages (Edit Pages, Tidy Up)   |
 
 Clicking a sidebar entry that's already selected also refreshes it.
 

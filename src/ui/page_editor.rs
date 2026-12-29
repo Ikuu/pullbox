@@ -196,7 +196,7 @@ impl PageEditor {
             let label = if all_removed { "Keep" } else { "Remove" };
             if ui
                 .add_enabled(selected > 0, egui::Button::new(label))
-                .on_hover_text("Remove or keep the selected pages (Delete)")
+                .on_hover_text("Remove or keep the selected pages (Space, R or Delete)")
                 .clicked()
             {
                 self.toggle_removed();
@@ -224,7 +224,7 @@ impl PageEditor {
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.weak("Drag pages to reorder them. Ctrl+click or Shift+click selects more than one.");
+                ui.weak("Space or R removes a page. Drag to reorder. Ctrl/Shift+click selects more.");
             });
         });
     }
@@ -245,6 +245,7 @@ impl PageEditor {
 
         let mut clicked = None;
         let mut dropped = None;
+        let mut hovered = None;
         ui.spacing_mut().item_spacing = vec2(TILE_GAP, TILE_GAP);
         for row in (0..self.pages.len()).collect::<Vec<_>>().chunks(columns) {
             ui.horizontal(|ui| {
@@ -252,6 +253,9 @@ impl PageEditor {
                     let response = self.tile(ui, i, numbers[i]);
                     if response.clicked() {
                         clicked = Some(i);
+                    }
+                    if response.hovered() {
+                        hovered = Some(i);
                     }
                     if let Some(name) = response.dnd_release_payload::<String>() {
                         // Before or after the page dropped on, by which half it's on.
@@ -271,6 +275,13 @@ impl PageEditor {
         }
         if let Some((name, to)) = dropped {
             self.drop_page(&name, to);
+        }
+        if page_tiles::remove_key_pressed(ui) {
+            if let Some(i) = hovered {
+                self.picks.point_at(&self.pages[i].name);
+            }
+            self.toggle_removed();
+            ui.ctx().request_repaint();
         }
     }
 
@@ -532,6 +543,36 @@ mod tests {
 
         e.images.set_preview_loading(long);
         assert_eq!(window_rect(&ctx, &mut e), nothing_picked, "a preview loading");
+    }
+
+    #[test]
+    fn space_removes_the_page_pointed_at() {
+        let ctx = egui::Context::default();
+        theme::apply_for_test(&ctx);
+        let mut e = editor(&["a", "b"]);
+        let draw = |e: &mut PageEditor, events: Vec<egui::Event>| {
+            let screen_rect = Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1400.0, 850.0)));
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect, events, ..Default::default() }, |ui| {
+                e.show(ui.ctx());
+            });
+            output.textures_delta.clear();
+            output.shapes.iter().find_map(|clipped| match &clipped.shape {
+                // The caption below the second page.
+                egui::Shape::Text(text) if text.galley.text() == "2" => Some(text.visual_bounding_rect().center()),
+                _ => None,
+            })
+        };
+        let key = |pressed| egui::Event::Key { key: egui::Key::Space, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        for _ in 0..3 {
+            draw(&mut e, Vec::new());
+        }
+        let second = draw(&mut e, Vec::new()).expect("the second page is shown");
+        draw(&mut e, vec![egui::Event::PointerMoved(second)]);
+        draw(&mut e, vec![key(true)]);
+        assert_eq!(e.kept(), ["a"]);
+        draw(&mut e, vec![key(false)]);
+        draw(&mut e, vec![key(true)]);
+        assert_eq!(e.kept(), ["a", "b"], "kept again");
     }
 
     #[test]
