@@ -5,10 +5,13 @@ section as its GitHub release notes, followed by
 `packaging/release-install.md`. Keep each entry on one line: GitHub shows
 line breaks in release notes as they are.
 
-## Unreleased
+## 0.14.0 – 2026-12-29
 
 ### Additions
 - Space or R removes or keeps the page pointed at, without clicking it first, in Tidy Up's bad pages step and Edit Pages. Pointing at one of several selected pages does all of them
+
+### Bug Fixes
+- Security: zbus, the library used to talk to the desktop's accessibility services, is updated for a known vulnerability (RUSTSEC-2026-0724)
 
 ## 0.13.0 – 2026-12-24
 
