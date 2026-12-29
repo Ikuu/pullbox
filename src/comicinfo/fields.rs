@@ -4,6 +4,8 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FieldKind {
     Text,
+    /// Any text, with common values to pick from.
+    Suggest(&'static [&'static str]),
     /// Long free text, edited in a multi-line box.
     MultiLine,
     Integer,
@@ -20,7 +22,7 @@ impl FieldKind {
             return true;
         }
         match self {
-            FieldKind::Text | FieldKind::MultiLine => true,
+            FieldKind::Text | FieldKind::Suggest(_) | FieldKind::MultiLine => true,
             FieldKind::Integer => value.parse::<i32>().is_ok(),
             FieldKind::Decimal => value.parse::<f32>().is_ok(),
             FieldKind::Choice(options) => options.contains(&value),
@@ -54,6 +56,10 @@ const AGE_RATING: &[&str] = &[
     "Teen",
     "X18+",
 ];
+
+/// As filled in from Metron (see `metron::format_of`). Annual and Omnibus
+/// mean something to the library (see `ComicMeta::edition`).
+const FORMATS: &[&str] = &["Annual", "Omnibus", "TPB", "Hard Cover", "Graphic Novel", "One-Shot", "Limited Series"];
 
 const fn field(name: &'static str, label: &'static str, kind: FieldKind) -> FieldDef {
     FieldDef { name, label, kind }
@@ -94,7 +100,7 @@ pub const FIELDS: &[FieldDef] = &[
     field("Web", "Web", Text),
     field("PageCount", "Pages", Integer),
     field("LanguageISO", "Language (ISO)", Text),
-    field("Format", "Format", Text),
+    field("Format", "Format", Suggest(FORMATS)),
     field("AgeRating", "Age Rating", Choice(AGE_RATING)),
     field("BlackAndWhite", "Black & White", Choice(YES_NO)),
     field("Manga", "Manga", Choice(MANGA)),

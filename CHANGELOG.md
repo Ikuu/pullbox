@@ -9,6 +9,7 @@ line breaks in release notes as they are.
 
 ### Additions
 - Annuals and omnibuses are told apart from a series' issues by their Format tag. With Format set to Annual, a comic numbered 1 isn't taken for the series' #1 in Series Check or the Pull List, and is shown as Annual #1. With Omnibus, it counts as a collected edition. A series named as one, such as Batman Annual, keeps its own numbering
+- Format in Edit Info has a list of common values to pick from, such as Annual, Omnibus and TPB. Anything else can still be typed
 
 ### Changes
 - The first scan after updating reads every tagged comic again, once, to find its Format tag

@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use egui::{Color32, RichText, Stroke, StrokeKind};
+use egui::{Color32, RichText, Stroke, StrokeKind, vec2};
 
 use super::widgets;
 use crate::comicinfo::ComicInfo;
@@ -143,6 +143,8 @@ impl InfoEditor {
     }
 
     pub fn show(&mut self, ctx: &egui::Context) -> Option<EditorOutcome> {
+        // Escape closes an open dropdown first, not the editor with it.
+        let dropdown_open = egui::Popup::is_any_open(ctx);
         let modal = egui::Modal::new(egui::Id::new("info_editor")).show(ctx, |ui| {
             ui.set_width(DIALOG_WIDTH);
             self.header(ui);
@@ -155,7 +157,7 @@ impl InfoEditor {
         });
 
         // Deliberately not closing on backdrop clicks, so a stray click can't lose edits.
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if !dropdown_open && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             return Some(EditorOutcome::Cancel);
         }
         modal.inner
@@ -270,7 +272,7 @@ fn field_row(ui: &mut egui::Ui, fields: &mut [FieldState], indices: &[usize]) {
     let weight = |kind: FieldKind| match kind {
         FieldKind::Integer | FieldKind::Decimal => 1.0,
         FieldKind::Choice(_) => 2.0,
-        FieldKind::Text | FieldKind::MultiLine => 4.0,
+        FieldKind::Text | FieldKind::Suggest(_) | FieldKind::MultiLine => 4.0,
     };
     let total_weight: f32 = indices.iter().map(|&i| weight(fields[i].def.kind)).sum();
     let spacing = ui.spacing().item_spacing.x;
@@ -297,6 +299,7 @@ fn field_editor(ui: &mut egui::Ui, field: &mut FieldState, width: f32) {
     let hint = if field.mixed { "(multiple values)" } else { "" };
     let response = match field.def.kind {
         FieldKind::Choice(options) => choice_editor(ui, field, options, hint, width),
+        FieldKind::Suggest(options) => suggest_editor(ui, field, options, hint, width),
         FieldKind::MultiLine => ui.add(
             egui::TextEdit::multiline(&mut field.value)
                 .hint_text(hint)
@@ -315,6 +318,39 @@ fn field_editor(ui: &mut egui::Ui, field: &mut FieldState, width: f32) {
         ui.painter().rect_stroke(response.rect, 2.0, stroke, StrokeKind::Outside);
         response.on_hover_text("Must be a number");
     }
+}
+
+/// A text box with an arrow beside it that lists common values.
+fn suggest_editor(
+    ui: &mut egui::Ui,
+    field: &mut FieldState,
+    options: &[&str],
+    hint: &str,
+    width: f32,
+) -> egui::Response {
+    const GAP: f32 = 2.0;
+    // Only Format has suggestions.
+    const HELP: &str = "What sort of comic it is: pick one or type your own. \
+                        An Annual's or Omnibus's number isn't counted as an issue of its series.";
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = GAP;
+        let arrow_width = ui.spacing().interact_size.y;
+        let text = egui::TextEdit::singleline(&mut field.value).hint_text(hint).desired_width(width - arrow_width - GAP);
+        let text = ui.add(text).on_hover_text(HELP);
+
+        let size = vec2(arrow_width, text.rect.height());
+        let arrow = ui.add(egui::Button::new("").min_size(size)).on_hover_text(HELP);
+        let (c, stroke) = (arrow.rect.center(), ui.style().interact(&arrow).fg_stroke);
+        let triangle = vec![c + vec2(-4.0, -2.0), c + vec2(4.0, -2.0), c + vec2(0.0, 3.0)];
+        ui.painter().add(egui::Shape::convex_polygon(triangle, stroke.color, Stroke::NONE));
+        egui::Popup::menu(&arrow).show(|ui| {
+            for option in options {
+                widgets::selectable_value(ui, &mut field.value, (*option).to_owned(), *option);
+            }
+        });
+        text
+    })
+    .inner
 }
 
 fn choice_editor(
@@ -339,4 +375,70 @@ fn choice_editor(
             }
         })
         .response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Pos2, Rect, Shape};
+
+    /// Draws the editor once; returns the texts shown and the arrows painted, and where.
+    fn draw(e: &mut InfoEditor, ctx: &egui::Context, events: Vec<Event>) -> (bool, Vec<(String, Rect)>, Vec<Rect>) {
+        let mut cancelled = false;
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 1600.0))), events, ..Default::default() };
+        let mut output = ctx.run_ui(input, |ui| {
+            cancelled = matches!(e.show(ui.ctx()), Some(EditorOutcome::Cancel));
+        });
+        output.textures_delta.clear();
+        let (mut texts, mut arrows) = (Vec::new(), Vec::new());
+        for clipped in &output.shapes {
+            match &clipped.shape {
+                Shape::Text(text) => texts.push((text.galley.text().to_owned(), text.visual_bounding_rect())),
+                Shape::Path(path) if path.points.len() == 3 && path.closed => arrows.push(path.visual_bounding_rect()),
+                _ => {}
+            }
+        }
+        (cancelled, texts, arrows)
+    }
+
+    fn click(e: &mut InfoEditor, ctx: &egui::Context, pos: Pos2) {
+        let button = |pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        draw(e, ctx, vec![Event::PointerMoved(pos)]);
+        draw(e, ctx, vec![button(true)]);
+        draw(e, ctx, vec![button(false)]);
+        draw(e, ctx, Vec::new());
+    }
+
+    #[test]
+    fn a_format_can_be_picked_or_typed() {
+        let ctx = egui::Context::default();
+        crate::theme::apply_for_test(&ctx);
+        let mut info = ComicInfo::default();
+        info.set("Format", "Director's Cut");
+        let mut e = InfoEditor::new(vec!["a.cbz".into()], &[info], None, "ComicVine");
+        // The editor takes about ten frames to grow to its full height.
+        for _ in 0..20 {
+            draw(&mut e, &ctx, Vec::new());
+        }
+        assert!(e.is_valid() && e.changed_count() == 0, "not a suggestion, but kept");
+        let (_, texts, arrows) = draw(&mut e, &ctx, Vec::new());
+        let label = texts.iter().find(|(t, _)| t == "Format").expect("the field is shown").1;
+        // Beside the text box, just below its label; the other dropdowns are further down.
+        let arrow = *arrows.iter().find(|a| (0.0..40.0).contains(&(a.top() - label.bottom()))).expect("it has an arrow");
+        let dialog = ctx.memory(|m| m.area_rect(egui::Id::new("info_editor"))).unwrap();
+        assert!(dialog.contains_rect(arrow), "{arrow:?} in {dialog:?}");
+
+        // Escape only closes the list.
+        click(&mut e, &ctx, arrow.center());
+        let escape = Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        assert!(!draw(&mut e, &ctx, vec![escape]).0);
+        let (_, texts, _) = draw(&mut e, &ctx, Vec::new());
+        assert!(!texts.iter().any(|(t, _)| t == "Annual"));
+
+        click(&mut e, &ctx, arrow.center());
+        let (_, texts, _) = draw(&mut e, &ctx, Vec::new());
+        let annual = texts.iter().find(|(t, _)| t == "Annual").expect("the list is open").1;
+        click(&mut e, &ctx, annual.center());
+        assert_eq!(e.changes(), [("Format", "Annual".to_owned())]);
+    }
 }
