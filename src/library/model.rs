@@ -108,6 +108,53 @@ pub struct ComicMeta {
     pub story_arc: String,
     /// The comic's place in its story arc.
     pub story_arc_number: String,
+    /// The Format tag, e.g. "Annual" or "TPB". Not the file's format.
+    pub issue_format: String,
+}
+
+/// A comic whose number isn't an issue number of the series it's tagged with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edition {
+    Annual,
+    Omnibus,
+}
+
+impl Edition {
+    fn label(self) -> &'static str {
+        match self {
+            Edition::Annual => "Annual",
+            Edition::Omnibus => "Omnibus",
+        }
+    }
+}
+
+impl ComicMeta {
+    /// Whether the Format tag says it's an annual or an omnibus, so its #1
+    /// isn't the series' #1. Not for a series that is itself one, such as
+    /// "Batman Annual": its numbers are its own.
+    pub fn edition(&self) -> Option<Edition> {
+        [Edition::Annual, Edition::Omnibus]
+            .into_iter()
+            .find(|e| has_word(&self.issue_format, e.label()))
+            .filter(|e| !has_word(&self.series, e.label()))
+    }
+
+    /// Its number for captions: "#7", "Annual #1", or empty if it has none.
+    pub fn number_label(&self) -> String {
+        let number = self.number.trim();
+        match self.edition() {
+            Some(edition) if number.is_empty() => edition.label().to_owned(),
+            // "Annual 2026" says so already.
+            Some(edition) if has_word(number, edition.label()) => number.to_owned(),
+            Some(edition) => format!("{} #{number}", edition.label()),
+            None if number.is_empty() => String::new(),
+            None => format!("#{number}"),
+        }
+    }
+}
+
+fn has_word(text: &str, word: &str) -> bool {
+    text.split(|c: char| !c.is_alphanumeric()).any(|w| w.eq_ignore_ascii_case(word))
 }
 
 impl ComicRecord {
@@ -135,6 +182,7 @@ impl ComicRecord {
                     writer: text("Writer"),
                     story_arc: text("StoryArc"),
                     story_arc_number: text("StoryArcNumber"),
+                    issue_format: text("Format"),
                 }
             }
             None => ComicMeta::default(),
@@ -167,11 +215,13 @@ impl ComicRecord {
         self.format == Format::Cbr || lower_ext(&self.path) != "cbz"
     }
 
-    /// Short name for captions: `Series #Number`, or the file name without extension.
+    /// Short name for captions: `Series #Number`, `Series Annual #Number`, or
+    /// the file name without extension.
     pub fn display_title(&self) -> String {
         let m = &self.meta;
-        match (m.series.is_empty(), m.number.is_empty()) {
-            (false, false) => format!("{} #{}", m.series, m.number),
+        let number = m.number_label();
+        match (m.series.is_empty(), number.is_empty()) {
+            (false, false) => format!("{} {number}", m.series),
             (false, true) => m.series.clone(),
             _ => self
                 .path
@@ -235,6 +285,28 @@ mod tests {
         assert!(record.matches("blue"));
         assert!(record.matches("foo"));
         assert!(!record.matches("étoileblue"));
+    }
+
+    #[test]
+    fn annuals_and_omnibuses_are_numbered_apart_from_their_series() {
+        let meta = |series: &str, number: &str, format: &str| ComicMeta {
+            series: series.into(),
+            number: number.into(),
+            issue_format: format.into(),
+            ..ComicMeta::default()
+        };
+        let label = |series, number, format| meta(series, number, format).number_label();
+        assert_eq!(meta("Batman", "1", "annual").edition(), Some(Edition::Annual));
+        assert_eq!(meta("Immortal Hulk", "1", "Omnibus HC").edition(), Some(Edition::Omnibus));
+        assert_eq!(meta("Batman", "1", "Limited Series").edition(), None);
+        assert_eq!(meta("Batman Annual", "1", "Annual").edition(), None, "its numbers are its own");
+
+        assert_eq!(label("Batman", "7", ""), "#7");
+        assert_eq!(label("Batman", "", ""), "");
+        assert_eq!(label("Batman", "1", "Annual"), "Annual #1");
+        assert_eq!(label("Batman", "", "Annual"), "Annual");
+        assert_eq!(label("Batman", "Annual 2026", "Annual"), "Annual 2026");
+        assert_eq!(label("Batman Annual", "1", "Annual"), "#1");
     }
 
     #[test]

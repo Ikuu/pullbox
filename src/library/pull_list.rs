@@ -168,7 +168,8 @@ pub fn months_before((year, month): (i32, i32), months: i32) -> (i32, i32) {
 
 /// The issues of a series in the library: the cover dates, as (year,
 /// month), of the comics with each normalised number. A name can cover
-/// several runs, each with its own #1.
+/// several runs, each with its own #1. Annuals and omnibuses are left out,
+/// as their numbers aren't the series'.
 pub type Owned = HashMap<String, Vec<Option<(i32, i32)>>>;
 
 /// Cover dates further apart than this are different issues with the same
@@ -182,6 +183,7 @@ pub fn owned_issues(comics: &[ComicRecord]) -> HashMap<SeriesKey, Owned> {
     for comic in comics {
         if let Some(key) = SeriesKey::of(comic)
             && !comic.meta.number.trim().is_empty()
+            && comic.meta.edition().is_none()
         {
             let date = comic.meta.year.map(|year| (year, comic.meta.month.unwrap_or(1)));
             owned.entry(key).or_default().entry(normalize_number(&comic.meta.number)).or_default().push(date);
@@ -200,7 +202,7 @@ fn is_owned(issue: &ListedIssue, owned: &Owned) -> bool {
 pub fn is_issue(comic: &ComicRecord, issue: &ListedIssue) -> bool {
     let number = comic.meta.number.trim();
     let date = comic.meta.year.map(|year| (year, comic.meta.month.unwrap_or(1)));
-    !number.is_empty() && normalize_number(number) == normalize_number(&issue.issue_number) && dated_near(date, issue)
+    !number.is_empty() && comic.meta.edition().is_none() && normalize_number(number) == normalize_number(&issue.issue_number) && dated_near(date, issue)
 }
 
 /// Whether a comic dated (year, month) can be this issue: true if either
@@ -761,6 +763,11 @@ mod tests {
         assert!(is_issue(&comic("/c/a.cbz", "X", None, "6", (2026, 11)), &six));
         assert!(!is_issue(&comic("/c/b.cbz", "X", None, "6", (2014, 3)), &six), "another run's #6");
         assert!(!is_issue(&comic("/c/c.cbz", "X", None, "5", (2026, 12)), &six));
+
+        let mut annual = comic("/c/d.cbz", "X", None, "6", (2026, 12));
+        annual.meta.issue_format = "Annual".into();
+        assert!(!is_issue(&annual, &six), "the sixth annual");
+        assert!(owned_issues(&[annual]).is_empty());
     }
 
     #[test]

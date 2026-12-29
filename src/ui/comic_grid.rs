@@ -128,8 +128,8 @@ fn badges(ui: &egui::Ui, cover: Rect, comic: &ComicRecord) {
     let font = TextStyle::Small.resolve(ui.style());
     let backdrop = palette.window_bg.gamma_multiply(0.88);
 
-    if !comic.meta.number.is_empty() {
-        let number = format!("#{}", comic.meta.number);
+    let number = comic.meta.number_label();
+    if !number.is_empty() {
         let pos = cover.left_bottom() + vec2(INSET, -INSET);
         paint_badge(painter, pos, Align2::LEFT_BOTTOM, &number, font.clone(), palette.selection_fg, palette.selection_bg);
     }

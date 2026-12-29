@@ -198,6 +198,15 @@ impl Database {
             // its chapters come from.
             self.conn.execute_batch("ALTER TABLE follows ADD COLUMN mangaupdates_title TEXT NOT NULL DEFAULT '';")?;
         }
+        if version < 16 && !self.has_column("comics", "issue_format")? {
+            // The Format tag, NULL until it's been read: the next scan reads
+            // those comics again. `modified` is left alone, as thumbnails
+            // and fingerprints go by it.
+            self.conn.execute_batch(
+                "ALTER TABLE comics ADD COLUMN issue_format TEXT;
+                 UPDATE comics SET issue_format = '' WHERE has_info = 0;",
+            )?;
+        }
         // Comics that turned up since their library folder was first
         // scanned and haven't been tidied up yet. A new table only.
         self.conn.execute_batch("CREATE TABLE IF NOT EXISTS to_tidy (path TEXT PRIMARY KEY);")?;

@@ -38,7 +38,9 @@ A desktop app for managing, tagging and compressing CBZ/CBR comic libraries.
 - **Series check**: finds missing issues, issues you have more than once and
   identical files, for the whole library (Tools menu) or one folder (right-click
   it). Trades count for the issues they collect, read from "Collects …" in their
-  summary or entered by you.
+  summary or entered by you. Set a comic's Format to `Annual` or `Omnibus` in
+  **Edit Info…** so its number isn't taken for an issue of the series: an
+  annual's #1 isn't the series' #1, and an omnibus counts as a trade.
 - **Pull list**: follow the series you're reading (**Pull List** in the
   sidebar or View menu; the first time, series with an issue from the last six
   months are offered) and Pullbox checks ComicVine for issues you don't have:

@@ -7,6 +7,9 @@
 //! trade's contents are unknown, gaps in its series can only be "possibly
 //! missing". Where Metron says a series has ended, issues after the
 //! library's last are missing too.
+//!
+//! A comic whose Format tag is Omnibus is a collected edition whatever its
+//! number, and one whose Format is Annual isn't an issue of the series' run.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
@@ -15,6 +18,7 @@ use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
 use super::ComicRecord;
+use super::model::Edition;
 use crate::util::natural_cmp;
 
 pub type Issues = BTreeSet<u32>;
@@ -33,6 +37,8 @@ const MAX_GAP: u32 = 5000;
 pub enum Kind {
     Single(u32),
     Trade,
+    /// Numbered apart from the series' issues.
+    Annual,
     /// No usable issue number, e.g. "1.MU" or an untitled one-shot.
     Other,
 }
@@ -40,8 +46,12 @@ pub enum Kind {
 /// Classifies a comic. Comics the user entered contents for are always trades.
 pub fn classify(comic: &ComicRecord, has_manual_contents: bool) -> Kind {
     let m = &comic.meta;
+    let edition = m.edition();
+    if edition == Some(Edition::Annual) && !has_manual_contents {
+        return Kind::Annual;
+    }
     let unnumbered_and_long = m.number.trim().is_empty() && comic.page_count >= TRADE_MIN_PAGES;
-    if has_manual_contents || looks_like_volume_title(&m.title) || unnumbered_and_long {
+    if has_manual_contents || edition == Some(Edition::Omnibus) || looks_like_volume_title(&m.title) || unnumbered_and_long {
         return Kind::Trade;
     }
     match issue_number(&m.number) {
@@ -368,6 +378,7 @@ pub fn check(
             let manual = entered.get(&comic.path);
             match classify(comic, manual.is_some()) {
                 Kind::Single(n) => singles.entry(n).or_default().push(comic.path.clone()),
+                Kind::Annual => {}
                 Kind::Other => report.unnumbered += 1,
                 Kind::Trade => {
                     let from_metron = metron.collects.get(&comic.path).and_then(|(issues, _)| parse_issue_list(issues));
@@ -539,6 +550,25 @@ mod tests {
         assert_eq!(classify(&comic("/a", "S", "", "Volcano Special", 30), false), Kind::Other);
         assert_eq!(classify(&comic("/a", "S", "1.MU", "", 30), false), Kind::Other);
         assert_eq!(classify(&comic("/a", "S", "3", "", 30), true), Kind::Trade);
+    }
+
+    #[test]
+    fn annuals_and_omnibuses_are_not_the_series_issues() {
+        let tagged = |path: &str, series: &str, format: &str, pages| {
+            let mut comic = comic(path, series, "1", "", pages);
+            comic.meta.issue_format = format.into();
+            comic
+        };
+        assert_eq!(classify(&tagged("/a", "Batman", "Annual", 40), false), Kind::Annual);
+        assert_eq!(classify(&tagged("/a", "Batman", "Annual", 40), true), Kind::Trade, "the user says what it collects");
+        assert_eq!(classify(&tagged("/a", "Hulk", "Omnibus", 1481), false), Kind::Trade);
+        assert_eq!(classify(&tagged("/a", "Batman Annual", "Annual", 40), false), Kind::Single(1));
+
+        // The annual is neither a second #1 nor in the trade.
+        let comics = vec![comic("/v1", "Batman", "", "Vol. 1", 184), comic("/1", "Batman", "1", "", 30), tagged("/annual", "Batman", "Annual", 40)];
+        let report = check_one(&comics, &[("/v1", "1-6")], &[]);
+        assert!(report.duplicates.is_empty());
+        assert_eq!(report.overlaps, vec![(1, PathBuf::from("/1"), PathBuf::from("/v1"))]);
     }
 
     #[test]

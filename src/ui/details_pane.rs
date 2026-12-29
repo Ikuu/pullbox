@@ -121,8 +121,9 @@ impl DetailsPane {
         let heading = if m.series.is_empty() { comic.display_title() } else { m.series.clone() };
         ui.add(egui::Label::new(RichText::new(heading).heading()).wrap());
         let mut subtitle = Vec::new();
-        if !m.number.is_empty() {
-            subtitle.push(format!("#{}", m.number));
+        let number = m.number_label();
+        if !number.is_empty() {
+            subtitle.push(number);
         }
         // Collected editions are often titled "Vol. 2: …" already.
         if let Some(volume) = m.volume.filter(|_| !m.title.starts_with("Vol")) {

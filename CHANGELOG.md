@@ -5,6 +5,14 @@ section as its GitHub release notes, followed by
 `packaging/release-install.md`. Keep each entry on one line: GitHub shows
 line breaks in release notes as they are.
 
+## Unreleased
+
+### Additions
+- Annuals and omnibuses are told apart from a series' issues by their Format tag. With Format set to Annual, a comic numbered 1 isn't taken for the series' #1 in Series Check or the Pull List, and is shown as Annual #1. With Omnibus, it counts as a collected edition. A series named as one, such as Batman Annual, keeps its own numbering
+
+### Changes
+- The first scan after updating reads every tagged comic again, once, to find its Format tag
+
 ## 0.14.0 – 2026-12-29
 
 ### Additions

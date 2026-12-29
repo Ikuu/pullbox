@@ -24,7 +24,7 @@ use crate::metron;
 const COMIC_DATA_TABLES: [&str; 5] = ["collects", "original_sizes", "metron_collects", "page_fingerprints", "to_tidy"];
 
 /// Bump when the schema changes and add a step to `migrate`.
-const SCHEMA_VERSION: i32 = 15;
+const SCHEMA_VERSION: i32 = 16;
 
 pub struct Database {
     conn: Connection,
@@ -135,7 +135,7 @@ impl Database {
         let mut stmt = self.conn.prepare(
             "SELECT path, size, modified, format, page_count, has_info, series, number,
                     volume, title, year, month, publisher, writer, compressed, added,
-                    story_arc, story_arc_number
+                    story_arc, story_arc_number, COALESCE(issue_format, '')
              FROM comics",
         )?;
         let comics = stmt
@@ -144,11 +144,12 @@ impl Database {
         Ok(comics)
     }
 
-    /// Size/mtime of every cached comic beneath `root`.
+    /// Size/mtime of every cached comic beneath `root`. Comics whose Format
+    /// tag hasn't been read yet have a zero mtime, so a scan reads them again.
     pub fn stamps_under(&self, root: &Path) -> Result<HashMap<PathBuf, FileStamp>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT path, size, modified FROM comics WHERE instr(path, ?1) = 1")?;
+            .prepare("SELECT path, size, IIF(issue_format IS NULL, 0, modified) FROM comics WHERE instr(path, ?1) = 1")?;
         let stamps = stmt
             .query_map([directory_prefix(path_str(root)?)], |r| {
                 Ok((
@@ -212,10 +213,10 @@ impl Database {
                 "INSERT OR REPLACE INTO comics
                      (path, size, modified, format, page_count, has_info, series, number,
                       volume, title, year, month, publisher, writer, compressed, added,
-                      story_arc, story_arc_number)
+                      story_arc, story_arc_number, issue_format)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
                          COALESCE((SELECT NULLIF(added, 0) FROM comics WHERE path = ?1), ?16),
-                         ?17, ?18)",
+                         ?17, ?18, ?19)",
             )?;
             for c in upserts {
                 let m = &c.meta;
@@ -238,6 +239,7 @@ impl Database {
                     c.added,
                     m.story_arc,
                     m.story_arc_number,
+                    m.issue_format,
                 ])?;
             }
 
@@ -276,6 +278,7 @@ fn record_from_row(r: &Row) -> rusqlite::Result<ComicRecord> {
             writer: r.get(13)?,
             story_arc: r.get(16)?,
             story_arc_number: r.get(17)?,
+            issue_format: r.get(18)?,
         },
     })
 }
@@ -315,6 +318,30 @@ mod tests {
         assert_eq!(db.all_comics().unwrap()[0].path, old);
         assert_eq!(db.all_collects().unwrap()[old], "1-3");
         assert!(db.original_sizes().unwrap().is_empty());
+    }
+
+    #[test]
+    fn upgrading_reads_format_tags_but_keeps_modification_times() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.db");
+        let mut db = Database::open(&path).unwrap();
+        let mut tagged = record("/lib/tagged.cbz", 1);
+        tagged.meta.has_info = true;
+        tagged.meta.issue_format = "Annual".into();
+        db.apply_changes(&[tagged.clone(), record("/lib/untagged.cbz", 1)], &[]).unwrap();
+        assert!(db.all_comics().unwrap().iter().any(|c| c.meta.issue_format == "Annual"));
+
+        // As 0.14.0 left it.
+        db.conn.execute_batch("ALTER TABLE comics DROP COLUMN issue_format; PRAGMA user_version = 15;").unwrap();
+        drop(db);
+        let mut db = Database::open(&path).unwrap();
+        let stamps = db.stamps_under(Path::new("/lib")).unwrap();
+        assert_eq!(stamps[Path::new("/lib/tagged.cbz")], (1, 0), "to be read again");
+        assert_eq!(stamps[Path::new("/lib/untagged.cbz")], (1, 1), "has no tags to read");
+        assert!(db.all_comics().unwrap().iter().all(|c| c.modified == 1), "thumbnails and fingerprints still match");
+
+        db.apply_changes(&[tagged], &[]).unwrap();
+        assert_eq!(db.stamps_under(Path::new("/lib")).unwrap()[Path::new("/lib/tagged.cbz")], (1, 1));
     }
 
     #[test]
