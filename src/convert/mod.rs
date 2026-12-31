@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-pub use avif::{CompressOptions, check_avifenc};
+pub use avif::{CompressOptions, EncodingPreset, check_avifenc};
 pub(crate) use progress::SavingFile;
 pub use progress::{Progress, Stage};
 pub use rewrite::Rewrite;

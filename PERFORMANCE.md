@@ -1,5 +1,78 @@
 # Pullbox performance
 
+## AVIF encoding presets
+
+**Balanced** is the default. It uses avifenc speed 8. **Compact** uses
+avifenc's default speed (6 on the test machine). **Fast** uses speed 10
+for lossy JPEGs and 8 for other inputs and lossless mode. All presets
+keep the chosen quality setting and the original page if the AVIF is
+at least as large. The same quality setting can give different decoded
+results at different speeds.
+
+### Generated pages
+
+These measurements compare 0.15.0 (`94f64f7`) with the new Balanced default
+on an i5-13600K (20 logical CPUs, 32 GiB RAM) running Linux, Rust 1.100.1
+and avifenc 1.4.2 with libaom 3.15.3. Each time is the median of three
+complete conversions of a fresh CBZ copy. The timer includes copying,
+extraction, encoding, repacking, syncing and replacing the archive.
+Temporary originals are deleted locally to keep them out of the desktop
+trash. Each generated page is distinct and measures 1200 × 1800 pixels.
+
+| Conversion | 0.15.0 | Balanced | Speedup | Output CBZ, before → after |
+| --- | ---: | ---: | ---: | ---: |
+| 16 JPEGs, quality 80 | 11.407 s | 1.895 s | 6.0× | 12.04 → 16.92 MB |
+| 8 greyscale PNGs, lossless | 1.661 s | 0.517 s | 3.2× | 16.59 → 16.70 MB |
+
+The JPEG input was 54.06 MB. Both settings saved space, but the faster
+encode retained less detail on this fixture. RGB peak signal-to-noise
+ratio fell from 32.34 to 30.36 dB (higher is better). For comparison,
+an earlier run with the Fast setting took 0.782 s and produced a 26.24 MB
+archive at 28.61 dB. The PNG input was 39.40 MB and both lossless outputs
+matched the original pixels exactly.
+
+| Workload | Average logical CPUs, before → after | Peak encoder RSS, before → after |
+| --- | ---: | ---: |
+| JPEG | 3.60 → 6.95 | 296 → 572 MiB |
+| PNG | 3.22 → 6.56 | 176 → 356 MiB |
+
+CPU usage includes the benchmark and its encoder children across the three
+timed runs. Peak encoder count rose from four to eight. The Linux sampler
+checks combined encoder RSS every 5 ms, excludes Pullbox itself, counts
+shared pages once per encoder and can miss short peaks.
+
+After timing, the harness checks all page names and dimensions, decodes
+every AVIF in the final archive and compares it with the decoded source.
+The lossless fixture stores grey pixels as RGB so it also exercises
+greyscale detection. The lossy fixture has sharp edges, gradients and
+grain. Results will vary with the artwork and the encoder.
+
+### Resource limits
+
+The shared pool allows up to half the available logical CPUs, rounded
+down, with a minimum of one and a maximum of eight single-threaded
+encoders. The pool also respects a smaller Rayon thread count. Each comic
+gets a memory budget of 25% of Linux MemAvailable, capped at 1 GiB
+(512 MiB fallback). Each worker reserves an estimated 32 MiB plus 20
+bytes per pixel for lossy JPEGs or 32 bytes per pixel for other pages.
+A page with unknown dimensions or an estimate above the budget runs
+alone. Actual usage can exceed the estimate.
+
+### Reproduce the default settings comparison
+
+With the prerequisites below, run
+
+```sh
+CARGO_BUILD_JOBS=5 nice -n 8 python3 tools/measure.py --avif 94f64f7 WORKTREE
+```
+
+With `--avif` and no revisions, the script compares HEAD with the working tree.
+
+The older eight-page benchmark uses one 300 × 400 JPEG and seven identical
+600 × 900 JPEGs. Run it with `python3 tools/measure.py 94f64f7 WORKTREE`.
+
+## Earlier measurements
+
 These local measurements compare 0.8.0 (`8746d9e`) with `f3e519f`. Both
 workloads used the same generated comics on Linux, an Intel i5-13600K,
 Rust 1.100.1 and avifenc 1.4.2. Times are in milliseconds. Each cell shows

@@ -244,7 +244,8 @@ impl TidyWindow {
             }
             Step::Compress => {
                 let options = settings.compress_options;
-                let quality = if options.lossless { "Lossless.".to_owned() } else { format!("Quality {}.", options.quality) };
+                let quality = if options.lossless { "Lossless".to_owned() } else { format!("Quality {}", options.quality) };
+                let quality = format!("{quality}. {} encoding.", options.preset.label());
                 match (self.needs.uncompressed, total) {
                     (n, t) if n == t => quality,
                     (n, _) => format!("{} not compressed yet. {quality}", tidy::count(n)),

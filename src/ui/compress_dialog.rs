@@ -4,7 +4,24 @@ use std::path::PathBuf;
 
 use egui::RichText;
 
-use crate::convert::CompressOptions;
+use crate::convert::{CompressOptions, EncodingPreset};
+
+pub(super) fn encoding_options(ui: &mut egui::Ui, options: &mut CompressOptions) {
+    ui.horizontal(|ui| {
+        ui.add_enabled(!options.lossless, egui::Slider::new(&mut options.quality, 0..=100).text("Quality"));
+        ui.checkbox(&mut options.lossless, "Lossless");
+    });
+    ui.horizontal(|ui| {
+        ui.label("Encoding");
+        for (preset, hint) in [
+            (EncodingPreset::Compact, "Spend more time encoding for smaller files."),
+            (EncodingPreset::Balanced, "Encode faster while keeping file sizes close to Compact."),
+            (EncodingPreset::Fast, "Use the fastest setting for lossy JPEGs. Files can be larger and lose more detail. Other pages use Balanced."),
+        ] {
+            ui.radio_value(&mut options.preset, preset, preset.label()).on_hover_text(hint);
+        }
+    });
+}
 
 /// Why a comic is left out of compression.
 pub const ALREADY_COMPRESSED: &str =
@@ -41,11 +58,7 @@ impl CompressDialog {
             }
             ui.separator();
 
-            ui.add_enabled(
-                !self.options.lossless,
-                egui::Slider::new(&mut self.options.quality, 0..=100).text("Quality"),
-            );
-            ui.checkbox(&mut self.options.lossless, "Lossless");
+            encoding_options(ui, &mut self.options);
             ui.add_space(6.0);
             ui.label(
                 RichText::new(

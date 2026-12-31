@@ -65,13 +65,7 @@ impl SettingsDialog {
                 ui.checkbox(&mut tidy.compress, "Compress to AVIF");
                 if tidy.compress {
                     ui.indent("tidy_compress", |ui| {
-                        ui.horizontal(|ui| {
-                            ui.add_enabled(
-                                !tidy.compress_options.lossless,
-                                egui::Slider::new(&mut tidy.compress_options.quality, 0..=100).text("Quality"),
-                            );
-                            ui.checkbox(&mut tidy.compress_options.lossless, "Lossless");
-                        });
+                        super::compress_dialog::encoding_options(ui, &mut tidy.compress_options);
                     });
                 }
                 ui.add_space(8.0);
