@@ -5,7 +5,9 @@ section as its GitHub release notes, followed by
 `packaging/release-install.md`. Keep each entry on one line: GitHub shows
 line breaks in release notes as they are.
 
-## 0.16.0 – 2026-12-31
+## 0.16.1 – 2026-12-31
+
+This release includes the new AVIF presets and two dependency fixes. [See all changes since 0.15.0](https://github.com/Ikuu/pullbox/compare/v0.15.0...v0.16.1).
 
 ### Additions
 - Choose an AVIF preset in **Compress** or **Settings → Tidy Up**. **Balanced** is the new default. **Compact** keeps the previous compression effort. **Fast** saves more time on lossy JPEGs, but files can be larger and lose more detail at the same quality setting
@@ -13,6 +15,13 @@ line breaks in release notes as they are.
 ### Changes
 - Pullbox adjusts how many pages it encodes at once to leave room for other apps. It uses up to half the available logical CPUs (one to eight workers) and takes page size and available memory into account
 - Lossless compression avoids decoding BMP and TIFF pages twice and spends less time writing temporary PNGs
+
+### Bug Fixes
+- Updated zbus to 5.19.2 and zvariant to 5.15.2 to address [RUSTSEC-2026-0740](https://rustsec.org/advisories/RUSTSEC-2026-0740.html) and [RUSTSEC-2026-0741](https://rustsec.org/advisories/RUSTSEC-2026-0741.html) in the desktop accessibility stack
+
+## 0.16.0 – 2026-12-31
+
+Tagged but unpublished. The AVIF changes are included in 0.16.1 with the dependency fixes above.
 
 ## 0.15.0 – 2026-12-29
 
