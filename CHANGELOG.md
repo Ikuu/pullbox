@@ -5,6 +5,15 @@ section as its GitHub release notes, followed by
 `packaging/release-install.md`. Keep each entry on one line: GitHub shows
 line breaks in release notes as they are.
 
+## 0.16.0 – 2026-12-31
+
+### Additions
+- Choose an AVIF preset in **Compress** or **Settings → Tidy Up**. **Balanced** is the new default. **Compact** keeps the previous compression effort. **Fast** saves more time on lossy JPEGs, but files can be larger and lose more detail at the same quality setting
+
+### Changes
+- Pullbox adjusts how many pages it encodes at once to leave room for other apps. It uses up to half the available logical CPUs (one to eight workers) and takes page size and available memory into account
+- Lossless compression avoids decoding BMP and TIFF pages twice and spends less time writing temporary PNGs
+
 ## 0.15.0 – 2026-12-29
 
 ### Additions
